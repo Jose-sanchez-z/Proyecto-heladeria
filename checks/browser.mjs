@@ -1,0 +1,115 @@
+import { chromium, expect } from '@playwright/test'
+import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { openDatabase } from '../backend/database/init.js'
+import { createApp } from '../backend/app.js'
+
+const dir = await mkdtemp(join(tmpdir(), 'gelato-browser-'))
+const db = openDatabase(join(dir, 'heladeria.db'))
+const server = createApp(db).listen(0, '127.0.0.1')
+await once(server, 'listening')
+const origin = 'http://127.0.0.1:' + server.address().port
+let browser
+try {
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const page = await context.newPage()
+  const external = []
+  const errors = []
+  await context.route('**/*', (route) => {
+    if (new URL(route.request().url()).origin === origin) return route.continue()
+    external.push(route.request().url())
+    return route.abort()
+  })
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.goto(origin)
+  const click = (name, options = {}) =>
+    page.getByRole('button', { name, exact: true, ...options }).click()
+  const dialog = () => page.getByRole('dialog')
+
+  await click(/Empleado 1 Caja y ventas/)
+  await page.keyboard.type('1111')
+  await page.getByLabel('Base inicial en efectivo').fill('20000')
+  await click('Abrir turno')
+  await expect(page.getByRole('button', { name: 'Reportes', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: /Disponible Cono doble/ }).click()
+  await dialog().getByRole('button', { name: /Fresa/ }).click()
+  await dialog()
+    .getByRole('button', { name: /Chocolate/ })
+    .click()
+  await dialog()
+    .getByRole('checkbox', { name: /Chispas de colores/ })
+    .check()
+  await dialog()
+    .getByRole('button', { name: /Agregar al ticket/ })
+    .click()
+  await page.keyboard.press('F2')
+  await click('Pago mixto')
+  await page.getByLabel('Efectivo', { exact: true }).fill('4000')
+  await page.getByLabel('Nequi', { exact: true }).fill('6000')
+  await page.getByLabel('Efectivo recibido').fill('5000')
+  await expect(dialog().locator('.change')).toContainText('1.000')
+  await click('Confirmar pago')
+  await expect(dialog()).toContainText('Recibo de venta')
+  await expect(dialog()).toContainText('10.000')
+  await expect(dialog()).toContainText('Cambio')
+  await dialog().getByLabel('Ancho de tirilla').selectOption('58')
+  await page.emulateMedia({ media: 'print' })
+  await expect(page.locator('.receipt')).toBeVisible()
+  await expect(page.locator('.topbar')).toBeHidden()
+  await page.emulateMedia({ media: 'screen' })
+  await click('Listo')
+  await click('Caja y turnos')
+  await click('Registrar movimiento')
+  await dialog().getByLabel('Concepto').fill('Hielo')
+  await dialog().getByLabel('Monto en COP').fill('500')
+  await dialog().getByRole('button', { name: 'Registrar movimiento' }).click()
+  await expect(page.locator('.summary-grid')).toContainText('23.500')
+  await click('Cerrar turno')
+  await dialog().getByLabel('Efectivo físico contado').fill('23500')
+  await expect(dialog()).toContainText('Caja cuadrada')
+  await click('Confirmar cierre')
+  await click('Cambiar de perfil')
+  await click(/Dueña Administración/)
+  await page.keyboard.type('1234')
+  await page.getByLabel('Base inicial en efectivo').fill('0')
+  await click('Abrir turno')
+  await click('Reportes')
+  await expect(page.locator('canvas')).toHaveCount(3)
+  await expect(page.locator('.kpi-grid')).toContainText('10.000')
+  await click('Anular')
+  await dialog().getByLabel('Motivo de anulación').fill('Devolución')
+  await dialog().getByLabel('PIN de administración').fill('1234')
+  await click('Confirmar anulación')
+  await expect(page.getByRole('cell', { name: 'Anulada', exact: true })).toBeVisible()
+  await click('Inventario')
+  await click('Productos y recetas')
+  await expect(page.getByRole('cell', { name: /Cono doble/ })).toBeVisible()
+  await click('Historial Kardex')
+  await expect(page.getByRole('table')).toContainText('Anulación de venta')
+  await click('Empleados')
+  await expect(page.getByText('Empleado 2', { exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+  })
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Punto de venta', exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Abrir menú' }).click()
+  await click('Cerrar sesión')
+  await expect(page.getByRole('heading', { name: 'Selecciona tu perfil' })).toBeVisible()
+  const overflows = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
+  expect(overflows).toBe(false)
+  expect(external).toEqual([])
+  expect(errors).toEqual([])
+  console.log(
+    'Flujo de caja, pago mixto, recibo, reporte, anulación, inventario, perfiles y PWA verificados en Chromium sin peticiones externas.',
+  )
+} finally {
+  await browser?.close()
+  await new Promise((resolve) => server.close(resolve))
+  db.close()
+  await rm(dir, { recursive: true, force: true })
+}

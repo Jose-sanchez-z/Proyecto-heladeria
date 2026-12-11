@@ -1,0 +1,124 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { hashPin, verifyPin } from './database/init.js'
+import { boolean, check, choice, integer, pin, routeId, string } from './validation.js'
+
+const SESSION_MS = 12 * 60 * 60 * 1000
+const cookie = 'gelato_session'
+const digest = (token) => createHash('sha256').update(token).digest('hex')
+
+export function registerAuth(api, db) {
+  const attempts = new Map()
+  const profile = db.prepare('SELECT id,nombre,rol,activo FROM usuarios WHERE id=?')
+  const profiles = db.prepare('SELECT id,nombre,rol,activo FROM usuarios ORDER BY id')
+  const credentials = db.prepare('SELECT * FROM usuarios WHERE id=? AND activo=1')
+  const admins = db.prepare("SELECT * FROM usuarios WHERE rol='ADMIN' AND activo=1 ORDER BY id")
+  const findSession =
+    db.prepare(`SELECT u.id,u.nombre,u.rol FROM sesiones s JOIN usuarios u ON u.id=s.usuario_id
+    WHERE s.token_hash=? AND s.vence>? AND u.activo=1`)
+  const clearSession = db.prepare('DELETE FROM sesiones WHERE token_hash=?')
+  const cookieSettings = { httpOnly: true, sameSite: 'strict', path: '/api' }
+
+  function authorizePin(key, value, users) {
+    pin(value)
+    const current = Date.now()
+    const attempt = attempts.get(key)
+    check(
+      !attempt || attempt.until <= current || attempt.count < 5,
+      'Demasiados intentos. Intenta de nuevo en un minuto.',
+      429,
+    )
+    const authorized = users.find((user) => verifyPin(value, user.pin_hash))
+    if (!authorized) {
+      attempts.set(key, {
+        count: attempt && attempt.until > current ? attempt.count + 1 : 1,
+        until: current + 60_000,
+      })
+      check(false, 'PIN incorrecto.', 401)
+    }
+    attempts.delete(key)
+    return authorized
+  }
+
+  function token(req) {
+    return req.headers.cookie?.match(/(?:^|;\s*)gelato_session=([a-f0-9]{64})(?:;|$)/)?.[1]
+  }
+
+  api.get('/perfiles', (req, res) => res.json(profiles.all().filter((user) => user.activo)))
+  api.post('/sesion', (req, res) => {
+    const options = { ...cookieSettings, secure: req.secure }
+    const id = integer(req.body.usuario_id, 'Usuario')
+    const user = credentials.get(id)
+    check(user, 'Usuario inactivo o inexistente.', 401)
+    authorizePin(`login:${id}`, req.body.pin, [user])
+    const raw = randomBytes(32).toString('hex')
+    db.transaction(() => {
+      db.prepare('DELETE FROM sesiones WHERE vence<=?').run(Date.now())
+      const previous = token(req)
+      if (previous) clearSession.run(digest(previous))
+      db.prepare('INSERT INTO sesiones VALUES (?,?,?)').run(digest(raw), id, Date.now() + SESSION_MS)
+    })()
+    res.cookie(cookie, raw, { ...options, maxAge: SESSION_MS }).json(profile.get(id))
+  })
+
+  api.use((req, res, next) => {
+    const raw = token(req)
+    req.user = raw && findSession.get(digest(raw), Date.now())
+    if (!req.user)
+      return res.status(401).json({ code: 'SESSION_REQUIRED', error: 'Inicia sesión para continuar.' })
+    next()
+  })
+  api.get('/sesion', (req, res) => res.json(req.user))
+  api.delete('/sesion', (req, res) => {
+    clearSession.run(digest(token(req)))
+    res
+      .clearCookie(cookie, { ...cookieSettings, secure: req.secure })
+      .status(204)
+      .end()
+  })
+
+  const requireAdmin = (req, res, next) => {
+    check(req.user.rol === 'ADMIN', 'Necesitas permisos de administración.', 403)
+    next()
+  }
+
+  api.get('/usuarios', requireAdmin, (req, res) => res.json(profiles.all()))
+  const saveUser = db.transaction((id, data) => {
+    const name = string(data.nombre, 'Nombre', 70)
+    const role = choice(data.rol, ['ADMIN', 'CAJERO'], 'Rol')
+    const active = boolean(data.activo, 'Estado')
+    const existing = id && credentials.get(id)
+    if (id) check(profile.get(id), 'Usuario no encontrado.', 404)
+    if (existing?.rol === 'ADMIN' && (!active || role !== 'ADMIN')) {
+      check(admins.all().length > 1, 'Debe quedar al menos una administradora activa.')
+    }
+    if (!active || (existing && existing.rol !== role)) {
+      check(
+        !db.prepare("SELECT id FROM turnos_caja WHERE usuario_id=? AND estado='ABIERTO'").get(id),
+        'Cierra el turno del usuario antes de cambiar su acceso.',
+        409,
+      )
+    }
+    if (data.pin || !id) pin(data.pin)
+    const hash = data.pin ? hashPin(data.pin) : null
+    if (!id) {
+      id = db
+        .prepare('INSERT INTO usuarios (nombre,rol,activo,pin_hash) VALUES (?,?,?,?)')
+        .run(name, role, active, hash).lastInsertRowid
+    } else {
+      db.prepare(
+        'UPDATE usuarios SET nombre=?,rol=?,activo=?,pin_hash=COALESCE(?,pin_hash) WHERE id=?',
+      ).run(name, role, active, hash, id)
+      if (hash || !active || existing?.rol !== role)
+        db.prepare('DELETE FROM sesiones WHERE usuario_id=?').run(id)
+    }
+    return profile.get(id)
+  })
+  api.post('/usuarios', requireAdmin, (req, res) =>
+    res.status(201).json(saveUser.immediate(null, req.body)),
+  )
+  api.put('/usuarios/:id', requireAdmin, (req, res) =>
+    res.json(saveUser.immediate(routeId(req), req.body)),
+  )
+
+  return { requireAdmin, adminPin: (value) => authorizePin('anulacion', value, admins.all()) }
+}
