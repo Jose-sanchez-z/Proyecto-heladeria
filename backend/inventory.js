@@ -80,9 +80,13 @@ const fefoOrder = 'fecha_vencimiento IS NULL,fecha_vencimiento,id'
 
 function consumeLotsFEFO(db, insumoId, cantidadAConsumir) {
   const lots = db.prepare(`${activeLots} AND insumo_id=? ORDER BY ${fefoOrder}`).all(insumoId)
+  return deductLots(db, lots, cantidadAConsumir)
+}
+
+function deductLots(db, lots, quantity) {
   const deduct = db.prepare('UPDATE insumo_lotes SET cantidad_disponible=? WHERE id=?')
   const allocations = []
-  let remaining = cantidadAConsumir
+  let remaining = quantity
   for (const lot of lots) {
     const cantidad = Math.min(remaining, lot.cantidad_disponible)
     deduct.run(rounded(lot.cantidad_disponible - cantidad), lot.id)
@@ -90,8 +94,8 @@ function consumeLotsFEFO(db, insumoId, cantidadAConsumir) {
     remaining = rounded(remaining - cantidad)
     if (!remaining) break
   }
-  check(!remaining, 'Las existencias de los lotes no coinciden con el inventario.', 409)
-  return allocations
+  const total = rounded(lots.reduce((sum, lot) => sum + lot.cantidad_disponible, 0))
+  return { allocations, remaining, total }
 }
 
 export function registerInventory(api, db, requireAdmin) {
@@ -100,8 +104,8 @@ export function registerInventory(api, db, requireAdmin) {
   const getRecipes = db.prepare(`SELECT r.insumo_id,r.cantidad_descuento,i.nombre,i.activo,i.stock_actual
     FROM producto_recetas r JOIN insumos i ON i.id=r.insumo_id WHERE r.producto_id=? ORDER BY r.id`)
   const inventoryChange = db.prepare(`INSERT INTO movimientos_inventario
-    (insumo_id,usuario_id,venta_id,tipo,cantidad,motivo,fecha_hora,causa_merma,costo_total)
-    VALUES (?,?,?,?,?,?,?,?,?)`)
+    (insumo_id,usuario_id,venta_id,tipo,cantidad,motivo,fecha_hora,causa_merma,costo_total,faltante_en_lotes)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`)
 
   const addLot = db.prepare(`INSERT INTO insumo_lotes
     (insumo_id,cantidad_inicial,cantidad_disponible,costo_unitario,fecha_vencimiento,fecha_ingreso)
@@ -141,18 +145,30 @@ export function registerInventory(api, db, requireAdmin) {
     }
 
     const timestamp = now()
+    let shortage = null
     let lots = reversalOf ? originalLots.all(reversalOf) : []
     if (amount < 0) {
-      lots = consumeLotsFEFO(db, id, -amount)
-    } else if (lots.length) {
-      for (const lot of lots) restoreLot.run(lot.cantidad, lot.lote_id, id)
+      const { allocations, remaining, total } = consumeLotsFEFO(db, id, -amount)
+      lots = allocations
+      if (type === 'VENTA') {
+        // NULL distingue una venta normal de una con desfase pero suficiente cobertura.
+        if (remaining || Math.abs(rounded(total - supply.stock_actual)) > 0.001) shortage = remaining
+      } else {
+        check(!remaining, 'Reconciliación de lotes necesaria antes de este ajuste.', 409)
+      }
     } else {
-      // Las ventas anteriores a la migración no tienen asignaciones de lote.
-      const lot = addLot.run(id, amount, amount, cost ?? unitCost, expiration ?? null, timestamp)
-      lots = [{ lote_id: lot.lastInsertRowid, cantidad: amount }]
+      for (const lot of lots) restoreLot.run(lot.cantidad, lot.lote_id, id)
+      // Al anular, reponer también la parte vendida sin lote identificado.
+      const unassigned = rounded(amount - lots.reduce((sum, lot) => sum + lot.cantidad, 0))
+      if (unassigned > 0) {
+        const lot = addLot.run(id, unassigned, unassigned, cost ?? unitCost, expiration ?? null, timestamp)
+        lots.push({ lote_id: lot.lastInsertRowid, cantidad: unassigned })
+      }
     }
     updateStock.run(nextStock, unitCost, id)
-    const movement = inventoryChange.run(id, user, sale, type, amount, reason, timestamp, wasteCause, totalCost)
+    const movement = inventoryChange.run(
+      id, user, sale, type, amount, reason, timestamp, wasteCause, totalCost, shortage,
+    )
     for (const lot of lots) recordLot.run(movement.lastInsertRowid, lot.lote_id, lot.cantidad)
   }
 
@@ -199,10 +215,31 @@ export function registerInventory(api, db, requireAdmin) {
     check(result.changes, 'Sabor no encontrado.', 404)
     res.json({ id, activo: active })
   })
+  const supplyBalances = db.prepare(`SELECT i.*,
+      ROUND(i.stock_actual - COALESCE(SUM(l.cantidad_disponible),0),3) AS diferencia_lotes
+    FROM insumos i LEFT JOIN insumo_lotes l ON l.insumo_id=i.id AND l.cantidad_disponible>0
+    GROUP BY i.id ORDER BY i.id`)
+  const hasMismatch = (supply) => Math.abs(supply.diferencia_lotes) > 0.001
+  const reconcile = db.transaction(() => {
+    const supplies = supplyBalances.all().filter(hasMismatch)
+    const fifo = db.prepare(`${activeLots} AND insumo_id=? ORDER BY id`)
+    for (const supply of supplies) {
+      const { id, diferencia_lotes: delta, costo_unitario: cost } = supply
+      if (delta > 0) addLot.run(id, delta, delta, cost, null, now())
+      else deductLots(db, fifo.all(id), -delta)
+      updateStock.run(supply.stock_actual, cost, id)
+    }
+    return { reconciliados: supplies.length }
+  })
+  api.post('/inventario/reconciliar-lotes', requireAdmin, (req, res) =>
+    res.json(reconcile.immediate()),
+  )
+
   api.get('/inventario', requireAdmin, (req, res) => {
-    const insumos = enrichWithForecast(db, db.prepare('SELECT * FROM insumos ORDER BY id').all())
+    const insumos = enrichWithForecast(db, supplyBalances.all())
     const bySupply = new Map()
     for (const supply of insumos) {
+      supply.desajuste_lotes = hasMismatch(supply)
       supply.lotes_activos = []
       bySupply.set(supply.id, supply.lotes_activos)
     }

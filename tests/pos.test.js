@@ -6,10 +6,22 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { createApp } from '../backend/app.js'
+import { defaultFolder } from '../backend/backup.js'
 import { openDatabase } from '../backend/database/init.js'
 
-async function setup(t) {
+const adminPin = '6482'
+const changePinPath = '/auth/cambiar-pin-inicial'
+
+async function setup(t, { factory = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'gelato-prueba-'))
+  // Aislar también la carpeta predeterminada de Documentos en cada prueba.
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const oldHome = process.env[homeKey]
+  process.env[homeKey] = dir
+  t.after(() => {
+    if (oldHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = oldHome
+  })
   const filename = join(dir, 'heladeria.db')
   const db = openDatabase(filename)
   const server = createApp(db).listen(0, '127.0.0.1')
@@ -40,8 +52,12 @@ async function setup(t) {
   }
   const admin = client()
   const cashier = client()
-  await admin('/sesion', 'POST', { usuario_id: 1, pin: '1234' })
-  await cashier('/sesion', 'POST', { usuario_id: 2, pin: '1111' })
+  if (!factory) {
+    await admin('/sesion', 'POST', { usuario_id: 1, pin: '1234' })
+    await admin(changePinPath, 'POST', { nuevo_pin: adminPin })
+    await cashier('/sesion', 'POST', { usuario_id: 2, pin: '1111' })
+    await cashier(changePinPath, 'POST', { nuevo_pin: '3748' })
+  }
   return { admin, cashier, dir, db, filename, client }
 }
 
@@ -86,10 +102,10 @@ test('Turno, pago mixto, costo histórico, anulación autorizada y cierre', asyn
   assert.equal(report.resumen.efectivo, 33500)
   await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '0000', motivo: 'Error' }, 401)
   await cashier('/ventas/' + sale.id + '/anulacion', 'POST', {
-    pin: '1234',
+    pin: adminPin,
     motivo: 'Producto equivocado',
   })
-  await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Reintento' }, 409)
+  await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: adminPin, motivo: 'Reintento' }, 409)
   assert.deepEqual([1, 2, 9, 11, 12].map(stock), [120, 200, 35, 135, 72])
   turn = await cashier('/turno')
   assert.equal(turn.total_efectivo_esperado, 29500)
@@ -164,7 +180,7 @@ test('Permisos, surtido, merma, receta y reversión exacta después de editarla'
     ...product,
     receta: [{ insumo_id: 1, cantidad_descuento: 1 }],
   })
-  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Devolución' })
+  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: adminPin, motivo: 'Devolución' })
   assert.equal(db.prepare('SELECT stock_actual FROM insumos WHERE id=?').get(supply.id).stock_actual, 3)
   await other('/sabores/11', 'PATCH', { activo: false })
   assert.equal((await other('/catalogo')).sabores.find((s) => s.id === 11).activo, 0)
@@ -340,7 +356,7 @@ test('Combos, promociones automáticas y descuento manual autorizado', async (t)
   const discounted = await cashier(
     '/ventas',
     'POST',
-    { ...manual, solicitud_id: 'pin-bueno', descuento: 1000, pin_admin: '1234' },
+    { ...manual, solicitud_id: 'pin-bueno', descuento: 1000, pin_admin: adminPin },
     201,
   )
   assert.equal(discounted.descuento, 1000)
@@ -352,7 +368,7 @@ test('Combos, promociones automáticas y descuento manual autorizado', async (t)
       ...manual,
       solicitud_id: 'descuento-excesivo',
       descuento: 12000,
-      pin_admin: '1234',
+      pin_admin: adminPin,
       pagos: [{ metodo: 'EFECTIVO', monto: 1 }],
     },
     400,
@@ -378,6 +394,8 @@ test('La migración incremental conserva los datos existentes', async (t) => {
   const filename = join(dir, 'heladeria.db')
   try {
     const legacy = openDatabase(filename)
+    legacy.exec('ALTER TABLE usuarios DROP COLUMN debe_cambiar_pin')
+    legacy.exec('ALTER TABLE movimientos_inventario DROP COLUMN faltante_en_lotes')
     legacy.exec('DROP TABLE movimiento_lotes')
     legacy.exec('DROP TABLE insumo_lotes')
     legacy.exec('DROP TABLE configuracion')
@@ -398,7 +416,7 @@ test('La migración incremental conserva los datos existentes', async (t) => {
 
     const migrated = openDatabase(filename)
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 10)
+      assert.equal(migrated.pragma('user_version', { simple: true }), 11)
       assert.deepEqual(
         migrated.prepare('SELECT cantidad_inicial,cantidad_disponible FROM insumo_lotes WHERE insumo_id=1').all(),
         [{ cantidad_inicial: 77, cantidad_disponible: 77 }],
@@ -929,7 +947,7 @@ test('Alertas de comportamiento y auditoría por empleado', async (t) => {
       201,
     )
     await cashier('/ventas/' + voided.id + '/anulacion', 'POST', {
-      pin: '1234',
+      pin: adminPin,
       motivo: 'Error de digitación',
     })
   }
@@ -941,7 +959,7 @@ test('Alertas de comportamiento y auditoría por empleado', async (t) => {
         solicitud_id: 'descuento-' + i,
         items: [{ producto_id: 1, cantidad: 1, sabores: [14] }],
         descuento: 500,
-        pin_admin: '1234',
+        pin_admin: adminPin,
         pagos: [{ metodo: 'EFECTIVO', monto: 5000 }],
       },
       201,
@@ -1080,7 +1098,7 @@ test('Pedidos y encargos con anticipo en un turno y cobro de saldo en otro', asy
   )
   const cancelled = await cashier('/pedidos/' + otherOrder.id + '/estado', 'PATCH', {
     estado: 'CANCELADO',
-    pin_admin: '1234',
+    pin_admin: adminPin,
     resolucion_cancelacion: 'RETENIDO',
   })
   assert.equal(cancelled.estado, 'CANCELADO')
@@ -1096,7 +1114,7 @@ const encargo = {
 }
 const devolucion = {
   estado: 'CANCELADO',
-  pin_admin: '1234',
+  pin_admin: adminPin,
   resolucion_cancelacion: 'DEVUELTO',
 }
 
@@ -1112,7 +1130,7 @@ test('Las cancelaciones de pedidos y las anulaciones de ventas comparten el bloq
   }
   await cashier(path, 'PATCH', devolucion, 429)
   await admin(path, 'PATCH', devolucion, 429)
-  await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Error' }, 429)
+  await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: adminPin, motivo: 'Error' }, 429)
   assert.equal((await cashier('/pedidos')).pedidos[0].estado, 'PENDIENTE')
   assert.equal((await cashier('/turno')).total_efectivo_esperado, 54000)
 })
@@ -1160,7 +1178,7 @@ test('La devolución de $20.000 descuenta el turno actual una sola vez y respeta
   await cashier(path, 'PATCH', devolucion, 409)
   const turn = await admin('/turno', 'POST', { base_inicial: 30000 }, 201)
   await admin(path, 'PATCH', { ...devolucion, pin_admin: '' }, 400)
-  await admin(path, 'PATCH', { estado: 'CANCELADO', pin_admin: '1234' }, 400)
+  await admin(path, 'PATCH', { estado: 'CANCELADO', pin_admin: adminPin }, 400)
   await admin(path, 'PATCH', { ...devolucion, resolucion_cancelacion: 'OTRA' }, 400)
   await admin(path, 'PATCH', { ...devolucion, total_abonado: 10000 }, 409)
   assert.equal((await admin('/turno')).total_efectivo_esperado, 30000)
@@ -1263,7 +1281,7 @@ test('El surtido pondera el costo y cada salida respeta el vencimiento de los lo
   order.items[0].sabores = [11, 11]
   const sale = await cashier('/ventas', 'POST', order, 201)
   assert.deepEqual(await lots(), [[later, 4], [null, 2]])
-  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Corrección' })
+  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: adminPin, motivo: 'Corrección' })
   assert.deepEqual(await lots(), [[earlier, 1], [later, 5], [null, 2]])
   await move('AJUSTE_MANUAL', -6)
   assert.deepEqual(await lots(), [[null, 2]])
@@ -1286,7 +1304,7 @@ test('El pronóstico cuenta días con ventas de toda la tienda en horario colomb
   await sell('mismo-dia-local', 9, '04', 11)
   await sell('otro-sabor', 3, '15', 12)
   const cancelled = await sell('anulada', 1, '12', 11)
-  await admin('/ventas/' + cancelled + '/anulacion', 'POST', { pin: '1234', motivo: 'Error' })
+  await admin('/ventas/' + cancelled + '/anulacion', 'POST', { pin: adminPin, motivo: 'Error' })
   const { insumos } = await admin('/inventario')
   assert.equal(insumos.find((s) => s.id === 11).consumo_diario, 2)
   assert.equal(insumos.find((s) => s.id === 12).consumo_diario, 1)
@@ -1297,7 +1315,10 @@ test('Solo administración restaura copias válidas y puede recuperar el estado 
   const restore = '/respaldos/restaurar'
   await cashier('/respaldos', 'GET', undefined, 403)
   await cashier(restore, 'POST', { archivo: 'prueba.db' }, 403)
-  assert.deepEqual((await admin('/respaldos')).respaldos, [])
+  const defaults = await admin('/respaldos')
+  assert.deepEqual(defaults.respaldos, [])
+  assert.equal(defaults.ruta_respaldos, defaultFolder())
+  assert.equal(defaults.ruta_respaldos, join(dir, 'Documents', 'Respaldos_GelatoPOS'))
   for (const [ruta_respaldo, expected] of [
     ['C:\\Datos', false], ['E:\\Copias', true], [join(dir, 'OneDrive'), true], [dir, false],
   ]) {
@@ -1317,11 +1338,13 @@ test('Solo administración restaura copias válidas y puede recuperar el estado 
   assert.equal(join(folder, archivo), result.ruta)
   await admin('/configuracion', 'PUT', { nombre_negocio: 'Actual' })
   await cashier('/ventas', 'POST', { ...mixedSale(), solicitud_id: 'otra-venta' }, 201)
+  await admin(restore, 'POST', { archivo }, 401)
+  await admin(restore, 'POST', { archivo, pin_admin: '7801' }, 401)
   await writeFile(join(folder, 'roto.db'), 'archivo corrupto')
   for (const name of ['../heladeria.db', '..\\heladeria.db', 'roto.db', 'nota.txt'])
-    await admin(restore, 'POST', { archivo: name }, 400)
+    await admin(restore, 'POST', { archivo: name, pin_admin: adminPin }, 400)
   assert.equal((await admin('/configuracion')).nombre_negocio, 'Actual')
-  const { respaldo_preventivo } = await admin(restore, 'POST', { archivo })
+  const { respaldo_preventivo } = await admin(restore, 'POST', { archivo, pin_admin: adminPin })
   assert.match(respaldo_preventivo, /^pre-restore-\d{8}-\d{6}\.db$/)
   const previous = new Database(join(folder, respaldo_preventivo), { readonly: true })
   try {
@@ -1333,10 +1356,10 @@ test('Solo administración restaura copias válidas y puede recuperar el estado 
   }
   assert.equal(db.prepare('SELECT count(*) FROM sesiones').pluck().get(), 0)
   await admin('/inventario', 'GET', undefined, 401)
-  await admin('/sesion', 'POST', { usuario_id: 1, pin: '1234' })
+  await admin('/sesion', 'POST', { usuario_id: 1, pin: adminPin })
   assert.equal((await admin('/configuracion')).nombre_negocio, 'Original')
   assert.equal((await admin('/reportes')).resumen.ventas, 10000)
-  await admin(restore, 'POST', { archivo: respaldo_preventivo })
+  await admin(restore, 'POST', { archivo: respaldo_preventivo, pin_admin: adminPin })
   assert.equal((await admin('/configuracion')).nombre_negocio, 'Actual')
   assert.equal(db.prepare('SELECT count(*) FROM ventas').pluck().get(), 2)
   assert.deepEqual(db.pragma('foreign_key_check'), [])
@@ -1349,6 +1372,8 @@ test('Restaurar una copia de versión 8 migra sus saldos sin cambiar el archivo 
   const legacy = openDatabase(filename)
   try {
     legacy.exec(`
+      ALTER TABLE usuarios DROP COLUMN debe_cambiar_pin;
+      ALTER TABLE movimientos_inventario DROP COLUMN faltante_en_lotes;
       DROP TABLE movimiento_lotes;
       DROP TABLE insumo_lotes;
       ALTER TABLE gastos_operativos DROP COLUMN fecha_anulacion;
@@ -1363,7 +1388,8 @@ test('Restaurar una copia de versión 8 migra sus saldos sin cambiar el archivo 
   } finally {
     legacy.close()
   }
-  await admin('/respaldos/restaurar', 'POST', { archivo })
+  await admin('/configuracion', 'PUT', { ruta_respaldo: dir })
+  await admin('/respaldos/restaurar', 'POST', { archivo, pin_admin: adminPin })
   assert.deepEqual(
     db.prepare('SELECT cantidad_disponible,costo_unitario,fecha_vencimiento FROM insumo_lotes WHERE insumo_id=11').get(),
     { cantidad_disponible: 43, costo_unitario: 1350, fecha_vencimiento: '2031-05-07' },
@@ -1374,5 +1400,184 @@ test('Restaurar una copia de versión 8 migra sus saldos sin cambiar el archivo 
     assert.equal(source.pragma('user_version', { simple: true }), 8)
   } finally {
     source.close()
+  }
+})
+
+test('El PIN de fábrica bloquea la operación y se reemplaza solo en la sesión actual', async (t) => {
+  const { admin, cashier, client, db } = await setup(t, { factory: true })
+  const login = { usuario_id: 1, pin: '1234' }
+  const other = client()
+  await other('/sesion', 'POST', login)
+  const user = await admin('/auth/login', 'POST', login)
+  assert.equal(user.requiere_cambio_pin, true)
+  assert.equal((await admin('/auth/me')).requiere_cambio_pin, true)
+  assert.equal((await admin('/sesion')).requiere_cambio_pin, true)
+  await admin('/inventario', 'GET', undefined, 403)
+  await admin('/turno', 'POST', { base_inicial: 500 }, 403)
+  await admin('/ventas', 'POST', mixedSale(), 403)
+  await admin('/respaldos', 'GET', undefined, 403)
+  await client()(changePinPath, 'POST', { nuevo_pin: adminPin }, 401)
+  for (const nuevo_pin of ['1234', '0000', '123', 'abcd', '12345', 9876])
+    await admin(changePinPath, 'POST', { nuevo_pin }, 400)
+  assert.equal((await admin('/auth/me')).requiere_cambio_pin, true)
+  const changed = await admin(changePinPath, 'POST', { nuevo_pin: adminPin })
+  assert.equal(changed.requiere_cambio_pin, false)
+  assert.equal(db.prepare('SELECT debe_cambiar_pin FROM usuarios WHERE id=1').pluck().get(), 0)
+  await other('/auth/me', 'GET', undefined, 401)
+  await admin(changePinPath, 'POST', { nuevo_pin: '9876' }, 409)
+  await admin('/turno', 'POST', { base_inicial: 500 }, 201)
+  await other('/auth/login', 'POST', login, 401)
+  const returning = await other('/sesion', 'POST', { usuario_id: 1, pin: adminPin })
+  assert.equal(returning.requiere_cambio_pin, false)
+  const worker = await cashier('/sesion', 'POST', { usuario_id: 2, pin: '1111' })
+  assert.equal(worker.requiere_cambio_pin, true)
+  await cashier(changePinPath, 'POST', { nuevo_pin: '1111' }, 400)
+})
+
+test('Las devoluciones digitales afectan solo al medio original o al elegido', async (t) => {
+  const { admin, cashier } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 5000 }, 201)
+  const order = await cashier('/pedidos', 'POST', { ...encargo, metodo_pago: 'NEQUI' }, 201)
+  assert.equal(order.metodo_devolucion_sugerido, 'NEQUI')
+  assert.equal((await cashier('/turno')).total_nequi_esperado, 20000)
+  const path = '/pedidos/' + order.id + '/estado'
+  await cashier(path, 'PATCH', { ...devolucion, metodo_devolucion: 'OTRO' }, 400)
+  const result = await cashier(path, 'PATCH', devolucion)
+  assert.equal(result.abonos.at(-1).metodo_pago, 'NEQUI')
+  assert.equal(result.abonos.at(-1).monto, -20000)
+  const current = await cashier('/turno')
+  assert.equal(current.total_nequi_esperado, 0)
+  assert.equal(current.total_efectivo_esperado, 5000)
+  const report = await admin('/reportes')
+  assert.equal(report.pagos.NEQUI, 0)
+  assert.equal(report.resumen.ventas, 0)
+  assert.equal(report.resumen.digital, 0)
+
+  const mixed = await cashier('/pedidos', 'POST', { ...encargo, metodo_pago: 'DAVIPLATA' }, 201)
+  const updated = await cashier('/pedidos/' + mixed.id + '/abonar', 'POST', {
+    monto: 30000, metodo_pago: 'NEQUI',
+  })
+  assert.equal(updated.metodo_devolucion_sugerido, 'NEQUI')
+  await admin('/turno', 'POST', { base_inicial: 10000 }, 201)
+  await admin('/pedidos/' + mixed.id + '/estado', 'PATCH', {
+    ...devolucion, metodo_devolucion: 'TRANSFERENCIA',
+  })
+  const turn = await admin('/turno')
+  assert.equal(turn.total_efectivo_esperado, 10000)
+  assert.equal(turn.total_transferencia_esperado, -50000)
+  const net = await admin('/reportes')
+  assert.equal(net.pagos.TRANSFERENCIA, -50000)
+  assert.equal(net.pagos.DAVIPLATA, 20000)
+  assert.equal(net.pagos.NEQUI, 30000)
+  assert.equal(net.resumen.ventas, 0)
+  assert.match(String(await admin('/reportes/csv')), /TRANSFERENCIA","-50000/)
+})
+
+test('Una venta tolera lotes incompletos y la reconciliación corrige faltantes y excedentes', async (t) => {
+  const { admin, cashier, db } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  db.exec(`UPDATE insumo_lotes SET cantidad_disponible=1 WHERE insumo_id=11;
+    INSERT INTO insumo_lotes (insumo_id,cantidad_inicial,cantidad_disponible,costo_unitario,fecha_ingreso)
+      VALUES (12,3,3,1200,'2030-01-01')`)
+  const order = mixedSale()
+  order.items[0].sabores = [11, 11]
+  const sale = await cashier('/ventas', 'POST', order, 201)
+  assert.equal(sale.desajuste_lotes, true)
+  assert.equal(sale.faltante_en_lotes, 1)
+  const items = async () => (await admin('/inventario')).insumos
+  const inventory = await items()
+  const supply = inventory.find((row) => row.id === 11)
+  assert.equal(supply.stock_actual, 88)
+  assert.equal(supply.desajuste_lotes, true)
+  assert.deepEqual(supply.lotes_activos, [])
+  assert.equal(inventory.find((row) => row.id === 12).desajuste_lotes, true)
+  const reconcile = '/inventario/reconciliar-lotes'
+  await cashier(reconcile, 'POST', {}, 403)
+  assert.equal((await admin(reconcile, 'POST', {})).reconciliados, 2)
+  assert.equal((await admin(reconcile, 'POST', {})).reconciliados, 0)
+  const fixed = await items()
+  assert.equal(fixed.some((row) => row.desajuste_lotes), false)
+  assert.equal(fixed.find((row) => row.id === 11).lotes_activos[0].fecha_vencimiento, null)
+  assert.deepEqual(fixed.find((row) => row.id === 12).lotes_activos.map((l) => l.cantidad_disponible), [69, 3])
+  const retry = await cashier('/ventas', 'POST', order, 201)
+  assert.equal(retry.id, sale.id)
+  assert.equal(retry.faltante_en_lotes, 1)
+  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: adminPin, motivo: 'Error' })
+  const restored = (await items()).find((row) => row.id === 11)
+  assert.equal(restored.stock_actual, 90)
+  assert.equal(restored.diferencia_lotes, 0)
+  await admin('/insumos/11/movimientos', 'POST', {
+    tipo: 'AJUSTE_MANUAL', cantidad: -90, motivo: 'Agotado',
+  })
+  await cashier('/ventas', 'POST', { ...order, solicitud_id: 'stock-agotado' }, 409)
+})
+
+test('La carpeta predeterminada permite guardar y restaurar todas las tablas, incluso nuevas', async (t) => {
+  const { admin, cashier, db } = await setup(t)
+  db.exec(`CREATE TABLE auditoria_extra (id INTEGER PRIMARY KEY, venta_id INTEGER REFERENCES ventas(id))`)
+  await cashier('/turno', 'POST', { base_inicial: 1000 }, 201)
+  const sale = await cashier('/ventas', 'POST', mixedSale(), 201)
+  db.prepare('INSERT INTO auditoria_extra VALUES (1,?)').run(sale.id)
+  const backup = await admin('/configuracion/respaldo-ahora', 'POST', {})
+  const list = await admin('/respaldos')
+  assert.equal(list.ruta_respaldos, defaultFolder())
+  const archivo = list.respaldos[0].archivo
+  assert.equal(backup.ruta, join(defaultFolder(), archivo))
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").pluck().all()
+  const rows = (conn, name) => conn.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()
+  const copy = new Database(backup.ruta, { readonly: true })
+  const expected = new Map(tables.map((name) => [name, rows(copy, name)]))
+  copy.close()
+  db.exec('DELETE FROM auditoria_extra')
+  await cashier('/ventas', 'POST', { ...mixedSale(), solicitud_id: 'otra' }, 201)
+  const badPath = join(defaultFolder(), 'incompleta.db')
+  await db.backup(badPath)
+  const incomplete = new Database(badPath)
+  incomplete.exec('DROP TABLE auditoria_extra')
+  incomplete.close()
+  const path = '/respaldos/restaurar'
+  await admin(path, 'POST', { archivo: 'incompleta.db', pin_admin: adminPin }, 400)
+  assert.equal(rows(db, 'ventas').length, 2)
+  await admin(path, 'POST', { archivo, pin_admin: adminPin })
+  for (const [name, saved] of expected)
+    assert.deepEqual(rows(db, name), name === 'sesiones' ? [] : saved, name)
+})
+
+test('Restaurar comparte el bloqueo por intentos de PIN con las cancelaciones', async (t) => {
+  const { admin, cashier } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const order = await cashier('/pedidos', 'POST', encargo, 201)
+  await admin('/configuracion/respaldo-ahora', 'POST', {})
+  const { archivo } = (await admin('/respaldos')).respaldos[0]
+  for (let attempt = 0; attempt < 5; attempt++)
+    await admin('/respaldos/restaurar', 'POST', { archivo, pin_admin: '0987' }, 401)
+  await admin('/respaldos/restaurar', 'POST', { archivo, pin_admin: adminPin }, 429)
+  await cashier('/pedidos/' + order.id + '/estado', 'PATCH', devolucion, 429)
+})
+
+test('Migrar desde la versión 10 conserva abonos y PIN personalizados y detecta los de fábrica', async (t) => {
+  const { admin, cashier, db, dir } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const order = await cashier('/pedidos', 'POST', encargo, 201)
+  await cashier('/pedidos/' + order.id + '/estado', 'PATCH', devolucion)
+  await admin('/usuarios', 'POST', { nombre: 'Temporal', rol: 'CAJERO', activo: true, pin: '0000' }, 201)
+  const filename = join(dir, 'version10.db')
+  await db.backup(filename)
+  const old = new Database(filename)
+  old.exec(`
+    ALTER TABLE usuarios DROP COLUMN debe_cambiar_pin;
+    ALTER TABLE movimientos_inventario DROP COLUMN faltante_en_lotes;
+    PRAGMA user_version=10;
+  `)
+  old.close()
+  const migrated = openDatabase(filename)
+  try {
+    const payments = 'SELECT * FROM pedido_abonos ORDER BY id'
+    assert.deepEqual(migrated.prepare(payments).all(), db.prepare(payments).all())
+    assert.deepEqual(migrated.prepare('SELECT debe_cambiar_pin FROM usuarios ORDER BY id').pluck().all(),
+      [0, 0, 1, 1])
+    assert.deepEqual(migrated.pragma('foreign_key_check'), [])
+  } finally {
+    migrated.close()
   }
 })

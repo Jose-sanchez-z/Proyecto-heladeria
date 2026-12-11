@@ -1,10 +1,10 @@
 import { copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { openDatabase } from './database/init.js'
 import { check } from './validation.js'
-import { createAutomaticBackup } from './backup.js'
+import { createAutomaticBackup, defaultFolder } from './backup.js'
 
 const BACKUP_NAME = /^[^/\\:\0]+\.db$/i
 const LOGO_PREFIX = /^data:image\/(png|jpeg|webp);base64,/
@@ -87,6 +87,31 @@ function preventiveBackup(db, folder) {
   }
 }
 
+function restoreTables(db, invalid) {
+  const names = (schema) => db.prepare(`SELECT name FROM ${schema}.sqlite_master
+    WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).pluck().all()
+  const expected = names('main')
+  check(JSON.stringify(expected) === JSON.stringify(names('copia')), invalid)
+  const columns = db.prepare('SELECT name FROM pragma_table_info(?,?) ORDER BY cid').pluck()
+  const parents = db.prepare(`SELECT "table" FROM pragma_foreign_key_list(?,'main')`).pluck()
+  const ordered = new Set()
+  const visiting = new Set()
+  function visit(table) {
+    if (ordered.has(table)) return
+    check(expected.includes(table) && !visiting.has(table), invalid)
+    check(JSON.stringify(columns.all(table, 'main')) === JSON.stringify(columns.all(table, 'copia')), invalid)
+    visiting.add(table)
+    for (const parent of parents.all(table)) {
+      if (parent !== table) visit(parent)
+    }
+    visiting.delete(table)
+    ordered.add(table)
+  }
+  // Insertar primero las tablas referenciadas y borrar en orden inverso.
+  for (const table of expected) visit(table)
+  return [...ordered].map((table) => table.replaceAll('"', '""'))
+}
+
 function restoreBackup(db, folder, archivo) {
   // Solo se admiten nombres exactos del listado local, sin rutas ni enlaces.
   check(typeof archivo === 'string' && BACKUP_NAME.test(archivo), 'Nombre de respaldo inválido.')
@@ -106,20 +131,7 @@ function restoreBackup(db, folder, archivo) {
     db.prepare('ATTACH DATABASE ? AS copia').run(stage)
     try {
       // El esquema y la conexión en uso se conservan. Nunca se sustituye un archivo WAL abierto.
-      // Padres antes de hijos para insertar y orden inverso para borrar.
-      const tables = [
-        'configuracion', 'usuarios', 'sesiones', 'insumos', 'productos', 'producto_recetas',
-        'promociones', 'turnos_caja', 'ventas', 'venta_detalles', 'venta_pagos', 'movimientos_caja',
-        'gastos_operativos', 'pedidos_encargos', 'pedido_abonos', 'insumo_lotes',
-        'movimientos_inventario', 'movimiento_lotes',
-      ]
-      const columns = db.prepare('SELECT name FROM pragma_table_info(?,?) ORDER BY cid').pluck()
-      const count = db.prepare(`SELECT count(*) FROM copia.sqlite_schema
-        WHERE type='table' AND name NOT LIKE 'sqlite_%'`).pluck().get()
-      check(count === tables.length, invalid)
-      for (const table of tables) {
-        check(columns.all(table, 'main').join() === columns.all(table, 'copia').join(), invalid)
-      }
+      const tables = restoreTables(db, invalid)
       check(db.prepare('SELECT 1 FROM copia.configuracion WHERE id=1').get(), invalid)
       check(db.prepare("SELECT 1 FROM copia.usuarios WHERE activo=1 AND rol='ADMIN'").get(), invalid)
       check(!db.pragma('copia.foreign_key_check').length, invalid)
@@ -153,7 +165,7 @@ export function registerSettings(api, db) {
 
   return {
     protect(requireAdmin) {
-      const backupFolder = () => current.get().ruta_respaldo || dirname(db.name)
+      const backupFolder = () => current.get().ruta_respaldo?.trim() || defaultFolder()
       api.get('/respaldos', requireAdmin, (req, res) => {
         const folder = backupFolder()
         res.json({
@@ -163,6 +175,8 @@ export function registerSettings(api, db) {
         })
       })
       api.post('/respaldos/restaurar', requireAdmin, (req, res) => {
+        check(req.body?.pin_admin, 'Ingresa el PIN de administración.', 401)
+        req.authorizeAdminPin(req.body.pin_admin)
         const preventive = restoreBackup(db, backupFolder(), req.body?.archivo)
         res.json({ ok: true, respaldo_preventivo: preventive })
       })

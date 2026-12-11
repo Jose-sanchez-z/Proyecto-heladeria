@@ -39,6 +39,7 @@ const payForm = ref({
 })
 
 const cancelPin = ref('')
+const refundMethod = ref('')
 const resolution = ref('')
 const deliveryCost = ref(0)
 const deliver = computed(
@@ -123,6 +124,7 @@ function openCancelModal(order) {
   error.value = ''
   cancelPin.value = ''
   resolution.value = ''
+  refundMethod.value = order.metodo_devolucion_sugerido ?? ''
   modal.value = 'cancelar'
 }
 
@@ -209,6 +211,7 @@ async function submitCancel() {
         ? {
             pin_admin: cancelPin.value,
             resolucion_cancelacion: resolution.value,
+            metodo_devolucion: resolution.value === 'DEVUELTO' ? refundMethod.value : undefined,
             total_abonado: selectedOrder.value.total_abonado,
           }
         : {}),
@@ -577,8 +580,15 @@ onMounted(load)
             <input v-model="resolution" type="radio" name="resolucion" value="DEVUELTO" required />
             <span>
               Devolver anticipo al cliente ({{ cop(selectedOrder.total_abonado) }})
-              <small class="block">Sale del efectivo del turno actual y revierte el ingreso.</small>
+              <small class="block">Se descuenta del medio elegido en el turno actual.</small>
             </span>
+          </label>
+          <label v-if="resolution === 'DEVUELTO'">
+            Medio de devolución
+            <select v-model="refundMethod" required>
+              <option v-for="(label, key) in payments" :key="key" :value="key">{{ label }}</option>
+            </select>
+            <small v-if="refundMethod !== 'EFECTIVO'">El efectivo del cajón se mantiene.</small>
           </label>
           <label class="check-row">
             <input v-model="resolution" type="radio" name="resolucion" value="RETENIDO" required />

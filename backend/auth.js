@@ -4,6 +4,7 @@ import { boolean, check, choice, integer, pin, routeId, string } from './validat
 
 const SESSION_MS = 12 * 60 * 60 * 1000
 const cookie = 'gelato_session'
+const factoryPin = (value) => value === '1234' || value === '0000'
 const digest = (token) => createHash('sha256').update(token).digest('hex')
 
 export function registerAuth(api, db) {
@@ -13,7 +14,7 @@ export function registerAuth(api, db) {
   const credentials = db.prepare('SELECT * FROM usuarios WHERE id=? AND activo=1')
   const admins = db.prepare("SELECT * FROM usuarios WHERE rol='ADMIN' AND activo=1 ORDER BY id")
   const findSession =
-    db.prepare(`SELECT u.id,u.nombre,u.rol FROM sesiones s JOIN usuarios u ON u.id=s.usuario_id
+    db.prepare(`SELECT u.id,u.nombre,u.rol,u.debe_cambiar_pin FROM sesiones s JOIN usuarios u ON u.id=s.usuario_id
     WHERE s.token_hash=? AND s.vence>? AND u.activo=1`)
   const clearSession = db.prepare('DELETE FROM sesiones WHERE token_hash=?')
   const cookieSettings = { httpOnly: true, sameSite: 'strict', path: '/api' }
@@ -40,7 +41,7 @@ export function registerAuth(api, db) {
   }
 
   function adminPin(value) {
-    return authorizePin('anulacion', value, admins.all())
+    return authorizePin('anulacion', value, admins.all().filter((user) => !user.debe_cambiar_pin))
   }
 
   function token(req) {
@@ -48,7 +49,7 @@ export function registerAuth(api, db) {
   }
 
   api.get('/perfiles', (req, res) => res.json(profiles.all().filter((user) => user.activo)))
-  api.post('/sesion', (req, res) => {
+  api.post(['/sesion', '/auth/login'], (req, res) => {
     const options = { ...cookieSettings, secure: req.secure }
     const id = integer(req.body.usuario_id, 'Usuario')
     const user = credentials.get(id)
@@ -61,7 +62,10 @@ export function registerAuth(api, db) {
       if (previous) clearSession.run(digest(previous))
       db.prepare('INSERT INTO sesiones VALUES (?,?,?)').run(digest(raw), id, Date.now() + SESSION_MS)
     })()
-    res.cookie(cookie, raw, { ...options, maxAge: SESSION_MS }).json(profile.get(id))
+    res.cookie(cookie, raw, { ...options, maxAge: SESSION_MS }).json({
+      ...profile.get(id),
+      requiere_cambio_pin: Boolean(user.debe_cambiar_pin),
+    })
   })
 
   api.use((req, res, next) => {
@@ -72,13 +76,40 @@ export function registerAuth(api, db) {
     req.authorizeAdminPin = adminPin
     next()
   })
-  api.get('/sesion', (req, res) => res.json(req.user))
+  api.get(['/sesion', '/auth/me'], (req, res) => {
+    const { debe_cambiar_pin, ...user } = req.user
+    res.json({ ...user, requiere_cambio_pin: Boolean(debe_cambiar_pin) })
+  })
   api.delete('/sesion', (req, res) => {
     clearSession.run(digest(token(req)))
     res
       .clearCookie(cookie, { ...cookieSettings, secure: req.secure })
       .status(204)
       .end()
+  })
+
+  const changeInitialPin = db.transaction((id, value, session) => {
+    const user = credentials.get(id)
+    check(user?.debe_cambiar_pin, 'El cambio de PIN inicial ya no está pendiente.', 409)
+    check(!factoryPin(value) && !verifyPin(value, user.pin_hash),
+      'Elige un PIN personal diferente al actual, a 1234 y a 0000.')
+    db.prepare('UPDATE usuarios SET pin_hash=?,debe_cambiar_pin=0 WHERE id=?').run(hashPin(value), id)
+    db.prepare('DELETE FROM sesiones WHERE usuario_id=? AND token_hash<>?').run(id, session)
+  })
+  api.post('/auth/cambiar-pin-inicial', (req, res) => {
+    const value = req.body?.nuevo_pin
+    check(typeof value === 'string' && /^\d{4}$/.test(value), 'El PIN debe tener cuatro dígitos.')
+    changeInitialPin.immediate(req.user.id, value, digest(token(req)))
+    res.json({ ...profile.get(req.user.id), requiere_cambio_pin: false })
+  })
+
+  api.use((req, res, next) => {
+    if (req.user.debe_cambiar_pin)
+      return res.status(403).json({
+        requiere_cambio_pin: true,
+        error: 'Por seguridad, cambia tu PIN de fábrica antes de continuar.',
+      })
+    next()
   })
 
   const requireAdmin = (req, res, next) => {
@@ -116,6 +147,8 @@ export function registerAuth(api, db) {
       if (hash || !active || existing?.rol !== role)
         db.prepare('DELETE FROM sesiones WHERE usuario_id=?').run(id)
     }
+    if (hash)
+      db.prepare('UPDATE usuarios SET debe_cambiar_pin=? WHERE id=?').run(Number(factoryPin(data.pin)), id)
     return profile.get(id)
   })
   api.post('/usuarios', requireAdmin, (req, res) =>

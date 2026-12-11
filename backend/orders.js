@@ -45,7 +45,15 @@ export function registerOrders(api, db, cash) {
     resolucion_cancelacion=?,turno_cancelacion_id=?,saldo_pendiente=0 WHERE id=?`)
 
   function hydrate(row) {
-    return row ? { ...row, abonos: abonosByOrder.all(row.id) } : null
+    if (!row) return null
+    const abonos = abonosByOrder.all(row.id)
+    const totals = new Map()
+    for (const { metodo_pago, monto } of abonos) {
+      if (monto > 0) totals.set(metodo_pago, (totals.get(metodo_pago) ?? 0) + monto)
+    }
+    // En un empate se propone el primer medio utilizado por el cliente.
+    const suggested = [...totals].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
+    return { ...row, abonos, metodo_devolucion_sugerido: suggested }
   }
 
   api.get('/pedidos', (req, res) => {
@@ -192,12 +200,17 @@ export function registerOrders(api, db, cash) {
       )
       cancelOrder.run(resolution, turn.id, id)
       if (resolution === 'DEVUELTO') {
+        const method = choice(
+          data.metodo_devolucion ?? hydrate(order).metodo_devolucion_sugerido,
+          methods,
+          'Medio de devolución',
+        )
         insertAbono.run(
           id,
           turn.id,
           user.id,
           -order.total_abonado,
-          'EFECTIVO',
+          method,
           'DEVOLUCION_CANCELACION',
           now(),
         )

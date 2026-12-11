@@ -12,6 +12,7 @@ export function hashPin(pin) {
 
 export function verifyPin(pin, hash) {
   const [salt, digest] = hash.split(':')
+  if (!salt || !/^[0-9a-f]{64}$/i.test(digest ?? '')) return false
   return timingSafeEqual(Buffer.from(digest, 'hex'), scryptSync(pin, salt, 32))
 }
 
@@ -253,7 +254,48 @@ const migrations = [
   ALTER TABLE gastos_operativos ADD COLUMN anulado_por_id INTEGER DEFAULT NULL REFERENCES usuarios(id);
   ALTER TABLE gastos_operativos ADD COLUMN fecha_anulacion TEXT DEFAULT NULL;
   `,
+  `
+  ALTER TABLE usuarios ADD COLUMN debe_cambiar_pin INTEGER NOT NULL DEFAULT 0
+    CHECK(debe_cambiar_pin IN (0,1));
+  ALTER TABLE movimientos_inventario ADD COLUMN faltante_en_lotes REAL
+    CHECK(faltante_en_lotes >= 0);
+
+  CREATE TABLE pedido_abonos_nuevo (
+    id INTEGER PRIMARY KEY,
+    pedido_id INTEGER NOT NULL REFERENCES pedidos_encargos(id),
+    turno_id INTEGER NOT NULL REFERENCES turnos_caja(id),
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    monto REAL NOT NULL,
+    metodo_pago TEXT NOT NULL CHECK(metodo_pago IN ('EFECTIVO','NEQUI','DAVIPLATA','TRANSFERENCIA')),
+    tipo_pago TEXT NOT NULL,
+    fecha_hora TEXT NOT NULL,
+    CHECK (
+      (tipo_pago IN ('ANTICIPO','ABONO','SALDO_ENTREGA') AND monto > 0)
+      OR (tipo_pago='DEVOLUCION_CANCELACION' AND monto < 0)
+    )
+  );
+  INSERT INTO pedido_abonos_nuevo (id,pedido_id,turno_id,usuario_id,monto,metodo_pago,tipo_pago,fecha_hora)
+    SELECT id,pedido_id,turno_id,usuario_id,monto,metodo_pago,tipo_pago,fecha_hora FROM pedido_abonos;
+  DROP TABLE pedido_abonos;
+  ALTER TABLE pedido_abonos_nuevo RENAME TO pedido_abonos;
+  CREATE INDEX abonos_pedido ON pedido_abonos(pedido_id);
+  CREATE INDEX abonos_turno ON pedido_abonos(turno_id);
+  CREATE UNIQUE INDEX devolucion_por_pedido ON pedido_abonos(pedido_id)
+    WHERE tipo_pago='DEVOLUCION_CANCELACION';
+  `,
 ]
+
+// Se ejecuta una vez al migrar, también después de sembrar una instalación nueva.
+function markFactoryPins(db) {
+  const mark = db.prepare('UPDATE usuarios SET debe_cambiar_pin=1 WHERE id=?')
+  for (const user of db.prepare('SELECT id,pin_hash FROM usuarios').all()) {
+    const defaults = ['1234', '0000']
+    if (user.id === 2) defaults.unshift('1111')
+    if (user.id === 3) defaults.unshift('2222')
+    if (defaults.some((value) => verifyPin(value, user.pin_hash))) mark.run(user.id)
+  }
+  db.exec('DELETE FROM sesiones WHERE usuario_id IN (SELECT id FROM usuarios WHERE debe_cambiar_pin=1)')
+}
 
 export function openDatabase(filename = process.env.GELATO_DB || resolve('data/heladeria.db')) {
   if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true })
@@ -269,6 +311,7 @@ export function openDatabase(filename = process.env.GELATO_DB || resolve('data/h
         if (index < version || sql === null) continue
         db.exec(sql)
         if (index === 0) seed(db, hashPin)
+        if (index === 10) markFactoryPins(db)
         db.pragma(`user_version = ${index + 1}`)
       }
     }).immediate()

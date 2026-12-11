@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowLeft,
   ArrowRight,
@@ -21,6 +21,13 @@ const store = usePos()
 const profiles = ref([])
 const selected = ref(null)
 const digits = ref('')
+const newPin = ref('')
+const repeatPin = ref('')
+const pinDialog = ref(null)
+watch(() => store.user?.requiere_cambio_pin, (required) => {
+  if (required) pinDialog.value.showModal()
+  else pinDialog.value.close()
+}, { flush: 'post' })
 const base = ref('')
 const error = ref('')
 const busy = ref(false)
@@ -45,14 +52,35 @@ async function submitPin() {
   error.value = ''
   try {
     const user = await api('/sesion', 'POST', { usuario_id: selected.value.id, pin: digits.value })
-    await store.refreshTurn()
+    digits.value = ''
+    if (!user.requiere_cambio_pin) await store.refreshTurn()
     store.user = user
-    if (store.turn) emit('ready')
+    if (!user.requiere_cambio_pin && store.turn) emit('ready')
   } catch (err) {
     error.value = err.message
     digits.value = ''
   } finally {
     busy.value = false
+  }
+}
+
+async function changePin() {
+  if (busy.value) return
+  if (newPin.value !== repeatPin.value) {
+    error.value = 'Los PIN no coinciden.'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    store.user = await api('/auth/cambiar-pin-inicial', 'POST', { nuevo_pin: newPin.value })
+    await store.refreshTurn()
+    if (store.turn) emit('ready')
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    busy.value = false
+    newPin.value = repeatPin.value = ''
   }
 }
 
@@ -74,6 +102,7 @@ async function logout() {
   try {
     await api('/sesion', 'DELETE')
     store.user = null
+    newPin.value = repeatPin.value = ''
     goBack()
     await loadProfiles()
   } catch (err) {
@@ -102,6 +131,7 @@ function keypad(event) {
 }
 
 onMounted(() => {
+  if (store.user?.requiere_cambio_pin) pinDialog.value.showModal()
   loadProfiles()
   window.addEventListener('keydown', keypad)
 })
@@ -110,6 +140,23 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keypad))
 
 <template>
   <div class="access-page">
+    <dialog ref="pinDialog" aria-labelledby="change-pin-title" @cancel.prevent>
+      <h2 id="change-pin-title">Por seguridad, cambia tu PIN de fábrica antes de continuar</h2>
+      <p>{{ store.user?.nombre }}, elige un PIN de cuatro dígitos distinto del actual, de 1234 y de 0000.</p>
+      <form class="open-turn-form" @submit.prevent="changePin">
+        <label>Nuevo PIN
+          <input v-model="newPin" type="password" inputmode="numeric" autocomplete="new-password"
+            pattern="[0-9]{4}" maxlength="4" required autofocus />
+        </label>
+        <label>Confirma el PIN
+          <input v-model="repeatPin" type="password" inputmode="numeric" autocomplete="new-password"
+            pattern="[0-9]{4}" maxlength="4" required />
+        </label>
+        <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        <button class="btn primary full" :disabled="busy">Guardar PIN y continuar</button>
+        <button class="btn secondary full" type="button" :disabled="busy" @click="logout">Cerrar sesión</button>
+      </form>
+    </dialog>
     <header class="access-header">
       <Brand />
       <div class="header-status"><span class="status-dot"></span>Sistema local</div>
@@ -180,7 +227,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keypad))
             </div>
             <p v-if="busy" class="access-status" role="status">Verificando PIN…</p>
           </div>
-          <div v-else>
+          <div v-else-if="!store.user.requiere_cambio_pin">
             <button class="back-button" :disabled="busy" @click="logout">
               <ArrowLeft :size="17" /> Cambiar de perfil
             </button>
@@ -227,3 +274,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keypad))
     </footer>
   </div>
 </template>
+
+<style scoped>
+dialog {
+  margin: auto;
+  border: 0;
+  border-radius: 20px;
+  padding: 24px;
+  width: min(420px, 94vw);
+  color: inherit;
+}
+dialog::backdrop {
+  background: rgb(30 18 28 / 55%);
+}
+dialog h2 {
+  font-size: 21px;
+  margin-bottom: 10px;
+}
+dialog input {
+  width: 100%;
+}
+</style>

@@ -25,6 +25,8 @@ export function registerSales(api, db, inventory, cash, auth, promotions) {
   const consumption = db.prepare(
     "SELECT id,insumo_id,cantidad FROM movimientos_inventario WHERE venta_id=? AND tipo='VENTA'",
   )
+  const lotWarnings = db.prepare(`SELECT insumo_id,faltante_en_lotes FROM movimientos_inventario
+    WHERE venta_id=? AND tipo='VENTA' AND faltante_en_lotes IS NOT NULL`)
   const detail = ({ detalle_personalizacion, ...row }) => ({
     ...row,
     personalizacion: JSON.parse(detalle_personalizacion),
@@ -33,6 +35,12 @@ export function registerSales(api, db, inventory, cash, auth, promotions) {
   function receipt(id, role) {
     const sale = saleById.get(id)
     const { costo_insumos, solicitud_id, ...publicSale } = sale
+    const warnings = lotWarnings.all(id)
+    if (warnings.length) {
+      publicSale.desajuste_lotes = true
+      publicSale.faltante_en_lotes = rounded(warnings.reduce((sum, w) => sum + w.faltante_en_lotes, 0))
+      publicSale.advertencias_lotes = warnings
+    }
     return {
       ...publicSale,
       ...(role === 'ADMIN' ? { costo_insumos } : {}),

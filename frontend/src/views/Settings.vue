@@ -9,6 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next'
+import Modal from '../components/Modal.vue'
 import { api, usePos } from '../store.js'
 import { dateTime } from '../format.js'
 
@@ -28,6 +29,9 @@ const backupMessage = ref('')
 const backups = ref(null)
 const backupError = ref('')
 const restoring = ref('')
+const selectedBackup = ref(null)
+const adminPin = ref('')
+const restoreError = ref('')
 const unsavedFolder = computed(() =>
   form.value.ruta_respaldo.trim() !== (store.config.ruta_respaldo || ''),
 )
@@ -43,20 +47,32 @@ async function loadBackups() {
 }
 onMounted(loadBackups)
 
-async function restore(file) {
+function selectBackup(file) {
   if (restoring.value || testing.value || busy.value || unsavedFolder.value) return
   if (!window.confirm(`¿Restaurar ${file.archivo} del ${dateTime(file.fecha)}? Se reemplazarán los datos actuales.`)) return
-  if (!window.confirm('Se guardará una copia preventiva y se cerrarán todas las sesiones. ¿Confirmas la restauración?')) return
+  adminPin.value = ''
+  restoreError.value = ''
+  selectedBackup.value = file
+}
+
+async function restore() {
+  const file = selectedBackup.value
+  if (!file || restoring.value || unsavedFolder.value) return
   restoring.value = file.archivo
   backupError.value = ''
   try {
-    const result = await api('/respaldos/restaurar', 'POST', { archivo: file.archivo })
+    const result = await api('/respaldos/restaurar', 'POST', {
+      archivo: file.archivo,
+      pin_admin: adminPin.value,
+    })
     window.alert('Restauración completa. Copia preventiva guardada en la misma carpeta como ' +
       result.respaldo_preventivo + '. Vuelve a iniciar sesión.')
     window.location.reload()
   } catch (err) {
-    backupError.value = err.message
+    restoreError.value = err.message
     restoring.value = ''
+  } finally {
+    adminPin.value = ''
   }
 }
 
@@ -302,7 +318,7 @@ async function testBackup() {
           </span>
           <small>
             Puedes usar una carpeta local, una memoria USB o una carpeta sincronizada con Google
-            Drive / OneDrive. Deja el campo vacío para usar la carpeta predeterminada.
+            Drive / OneDrive. Deja el campo vacío para usar Documentos/Respaldos_GelatoPOS.
           </small>
         </label>
         <div class="backup-status">
@@ -342,7 +358,7 @@ async function testBackup() {
                 type="button"
                 :disabled="busy || testing || !!restoring || uploading"
                 :aria-label="'Restaurar ' + file.archivo"
-                @click="restore(file)"
+                @click="selectBackup(file)"
               >
                 {{ restoring === file.archivo ? 'Restaurando…' : 'Restaurar' }}
               </button>
@@ -357,6 +373,25 @@ async function testBackup() {
         </button>
       </div>
     </form>
+    <Modal
+      v-if="selectedBackup"
+      title="Confirmar restauración"
+      :description="selectedBackup.archivo"
+      :busy="!!restoring"
+      @close="selectedBackup = null; adminPin = ''"
+    >
+      <form @submit.prevent="restore">
+        <p>Se guardará una copia preventiva y se cerrarán todas las sesiones.</p>
+        <label>PIN de administración
+          <input v-model="adminPin" required type="password" inputmode="numeric"
+            pattern="[0-9]{4}" maxlength="4" autocomplete="off" />
+        </label>
+        <p v-if="restoreError" class="form-error" role="alert">{{ restoreError }}</p>
+        <button class="btn danger full" :disabled="!!restoring || adminPin.length !== 4">
+          {{ restoring ? 'Restaurando…' : 'Confirmar restauración' }}
+        </button>
+      </form>
+    </Modal>
   </main>
 </template>
 

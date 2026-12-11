@@ -92,7 +92,7 @@ async function loadOrdersCount() {
 }
 
 watch(
-  () => store.admin,
+  () => store.admin && !store.user?.requiere_cambio_pin,
   (admin) => {
     if (admin) loadAlerts()
     else alertCount.value = 0
@@ -134,7 +134,7 @@ onMounted(async () => {
   }
   try {
     const user = await api('/sesion')
-    await store.refreshTurn()
+    if (!user.requiere_cambio_pin) await store.refreshTurn()
     store.user = user
   } catch (err) {
     if (err.status !== 401) store.notify(err.message, 'error')
@@ -149,7 +149,7 @@ onMounted(async () => {
     <Brand />
     <p>Iniciando {{ store.config.nombre_negocio }}…</p>
   </div>
-  <Access v-else-if="!store.user || !store.turn" @ready="navigate('pos')" />
+  <Access v-else-if="!store.user || store.user.requiere_cambio_pin || !store.turn" @ready="navigate('pos')" />
   <div v-else class="app-shell">
     <div v-if="drawer" class="mobile-backdrop" @click="drawer = false"></div>
     <aside class="sidebar" :class="{ 'sidebar-open': drawer }">

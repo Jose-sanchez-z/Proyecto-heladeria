@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, unlinkSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 const DEFAULT_FOLDER = 'Respaldos_GelatoPOS'
 const MAX_BACKUPS = 30
@@ -20,15 +20,7 @@ function bogotaStamp(date = new Date()) {
   return `${value('year')}-${value('month')}-${value('day')}-${value('hour')}${value('minute')}`
 }
 
-function isTemporary(filename) {
-  const folder = dirname(resolve(filename)).toLowerCase()
-  const temp = resolve(tmpdir()).toLowerCase()
-  return folder === temp || folder.startsWith(temp + sep)
-}
-
-function defaultFolder(db) {
-  if (db.name === ':memory:') return join(tmpdir(), DEFAULT_FOLDER)
-  if (db.name && isTemporary(db.name)) return dirname(resolve(db.name))
+export function defaultFolder() {
   return join(homedir(), 'Documents', DEFAULT_FOLDER)
 }
 
@@ -73,7 +65,7 @@ export async function createAutomaticBackup(db) {
     const config = db
       .prepare('SELECT ruta_respaldo, respaldo_auto_cierre FROM configuracion WHERE id = 1')
       .get()
-    const folder = (config?.ruta_respaldo || '').trim() || defaultFolder(db)
+    const folder = (config?.ruta_respaldo || '').trim() || defaultFolder()
     file = join(folder, `heladeria-${bogotaStamp()}.db`)
     mkdirSync(folder, { recursive: true })
     await db.backup(file)

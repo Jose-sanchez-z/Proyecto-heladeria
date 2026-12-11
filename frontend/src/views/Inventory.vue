@@ -56,7 +56,7 @@ const listed = computed(() => {
   if (tab.value === 'stock') {
     if (onlyAlerts.value)
       rows = rows.filter((item) =>
-        ['AGOTADO', 'CRITICO', 'PREVENTIVO'].includes(item.nivel_alerta),
+        item.desajuste_lotes || ['AGOTADO', 'CRITICO', 'PREVENTIVO'].includes(item.nivel_alerta),
       )
     if (onlyExpiring.value)
       rows = rows.filter((item) =>
@@ -162,6 +162,21 @@ async function load() {
     store.notify(e.message, 'error')
   }
 }
+const mismatches = computed(() => supplies.value.filter((s) => s.desajuste_lotes))
+async function reconcileLots() {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const result = await api('/inventario/reconciliar-lotes', 'POST', {})
+    await load()
+    store.notify(`Insumos reconciliados: ${result.reconciliados}.`)
+  } catch (e) {
+    store.notify(e.message, 'error')
+  } finally {
+    busy.value = false
+  }
+}
+
 async function more() {
   busy.value = true
   try {
@@ -392,6 +407,17 @@ onMounted(load)
         }}
       </button>
     </div>
+    <div v-if="mismatches.length" class="stock-alert" role="alert">
+      <TriangleAlert :size="18" />
+      <div>
+        <b>El stock registrado y los lotes no coinciden</b>
+        <p>{{ mismatches.map((s) => s.nombre).join(', ') }}</p>
+        <small>Se ajustarán los lotes al stock registrado sin cambiar las existencias.</small>
+      </div>
+      <button class="btn secondary small" :disabled="busy" @click="reconcileLots">
+        Reconciliar lotes
+      </button>
+    </div>
     <div class="chips">
       <button
         v-for="(name, id) in titles"
@@ -504,6 +530,10 @@ onMounted(load)
                   ></i>
                 </div>
                 <small>Mín. {{ quantity(s.stock_minimo) }}</small>
+                <small v-if="s.desajuste_lotes">
+                  {{ s.diferencia_lotes > 0 ? 'Faltan' : 'Sobran' }}
+                  {{ quantity(Math.abs(s.diferencia_lotes)) }} {{ units[s.unidad_medida] }} en lotes
+                </small>
                 <details v-if="s.lotes_activos.length">
                   <summary>Lotes activos ({{ s.lotes_activos.length }})</summary>
                   <small v-for="lot in s.lotes_activos" :key="lot.id">
