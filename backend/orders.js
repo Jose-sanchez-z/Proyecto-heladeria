@@ -1,4 +1,3 @@
-import { verifyPin } from './database/init.js'
 import {
   check,
   choice,
@@ -8,13 +7,18 @@ import {
   money,
   now,
   optional,
-  pin,
   routeId,
   string,
   time24,
 } from './validation.js'
 
 const orderStates = ['PENDIENTE', 'LISTO', 'ENTREGADO', 'CANCELADO', 'ACTIVOS']
+
+function estimatedCost(value, total) {
+  const cost = value == null || value === '' ? 0 : money(value, 'Costo estimado', 0)
+  check(cost <= total, 'El costo estimado no puede superar el total del pedido.')
+  return cost
+}
 
 export function registerOrders(api, db, cash) {
   const getOrder = db.prepare(`SELECT p.*,u.nombre AS usuario FROM pedidos_encargos p
@@ -33,20 +37,15 @@ export function registerOrders(api, db, cash) {
     FROM pedidos_encargos WHERE estado IN ('PENDIENTE','LISTO')`)
   const insertOrder = db.prepare(`INSERT INTO pedidos_encargos
     (turno_creacion_id,usuario_id,cliente_nombre,cliente_telefono,descripcion_pedido,
-     fecha_entrega,hora_entrega,total_pedido,total_abonado,saldo_pendiente,estado,notas,fecha_creacion)
-    VALUES (?,?,?,?,?,?,?,?,?,?,'PENDIENTE',?,?)`)
+     fecha_entrega,hora_entrega,total_pedido,costo_estimado,total_abonado,saldo_pendiente,estado,notas,fecha_creacion)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,'PENDIENTE',?,?)`)
   const insertAbono = db.prepare(`INSERT INTO pedido_abonos
     (pedido_id,turno_id,usuario_id,monto,metodo_pago,tipo_pago,fecha_hora) VALUES (?,?,?,?,?,?,?)`)
-  const activeAdmins = db.prepare("SELECT pin_hash FROM usuarios WHERE rol='ADMIN' AND activo=1")
+  const cancelOrder = db.prepare(`UPDATE pedidos_encargos SET estado='CANCELADO',
+    resolucion_cancelacion=?,turno_cancelacion_id=?,saldo_pendiente=0 WHERE id=?`)
 
   function hydrate(row) {
     return row ? { ...row, abonos: abonosByOrder.all(row.id) } : null
-  }
-
-  function verifyAdminPin(rawPin) {
-    pin(rawPin)
-    const ok = activeAdmins.all().some((admin) => verifyPin(rawPin, admin.pin_hash))
-    check(ok, 'PIN de administración incorrecto.', 401)
   }
 
   api.get('/pedidos', (req, res) => {
@@ -90,6 +89,7 @@ export function registerOrders(api, db, cash) {
       deliveryDate,
       deliveryTime,
       total,
+      estimatedCost(data.costo_estimado, total),
       advance,
       total - advance,
       notes,
@@ -116,6 +116,10 @@ export function registerOrders(api, db, cash) {
       409,
     )
     const deliver = Boolean(data.marcar_entregado)
+    if (deliver && data.costo_estimado != null && data.costo_estimado !== '') {
+      const cost = estimatedCost(data.costo_estimado, order.total_pedido)
+      db.prepare('UPDATE pedidos_encargos SET costo_estimado=? WHERE id=?').run(cost, id)
+    }
     const stamp = now()
 
     if (order.saldo_pendiente === 0) {
@@ -159,7 +163,7 @@ export function registerOrders(api, db, cash) {
     res.json(payOrder.immediate(routeId(req), req.user.id, req.body)),
   )
 
-  const changeState = db.transaction((id, user, data) => {
+  const changeState = db.transaction((id, user, data, authorizeAdminPin) => {
     const order = getOrder.get(id)
     check(order, 'Pedido no encontrado.', 404)
     check(
@@ -168,15 +172,42 @@ export function registerOrders(api, db, cash) {
       409,
     )
     const state = choice(data.estado, ['LISTO', 'CANCELADO'], 'Estado del pedido')
-    if (state === 'CANCELADO' && order.total_abonado > 0 && user.rol !== 'ADMIN') {
+    if (state === 'LISTO') {
+      db.prepare("UPDATE pedidos_encargos SET estado='LISTO' WHERE id=?").run(id)
+    } else if (order.total_abonado === 0) {
+      cancelOrder.run(null, null, id)
+    } else {
+      const turn = cash.openTurn(user.id)
       check(data.pin_admin, 'Ingresa el PIN de administración para cancelar un pedido con abonos.')
-      verifyAdminPin(data.pin_admin)
+      authorizeAdminPin(data.pin_admin)
+      const resolution = choice(
+        data.resolucion_cancelacion,
+        ['DEVUELTO', 'RETENIDO'],
+        'Destino del anticipo',
+      )
+      check(
+        data.total_abonado === undefined || data.total_abonado === order.total_abonado,
+        'El monto abonado cambió. Actualiza el pedido antes de cancelar.',
+        409,
+      )
+      cancelOrder.run(resolution, turn.id, id)
+      if (resolution === 'DEVUELTO') {
+        insertAbono.run(
+          id,
+          turn.id,
+          user.id,
+          -order.total_abonado,
+          'EFECTIVO',
+          'DEVOLUCION_CANCELACION',
+          now(),
+        )
+        cash.refreshTurn(turn.id)
+      }
     }
-    db.prepare('UPDATE pedidos_encargos SET estado=? WHERE id=?').run(state, id)
     return hydrate(getOrder.get(id))
   })
 
   api.patch('/pedidos/:id/estado', (req, res) =>
-    res.json(changeState.immediate(routeId(req), req.user, req.body)),
+    res.json(changeState.immediate(routeId(req), req.user, req.body, req.authorizeAdminPin)),
   )
 }

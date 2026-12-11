@@ -15,8 +15,9 @@ export function registerCash(api, db) {
   const getTurn = db.prepare('SELECT * FROM turnos_caja WHERE id=?')
   const payments = db.prepare(`SELECT p.metodo,SUM(p.monto) AS monto FROM venta_pagos p
     JOIN ventas v ON v.id=p.venta_id WHERE v.turno_id=? AND v.estado='COMPLETADA' GROUP BY p.metodo`)
-  const orderPayments = db.prepare(`SELECT metodo_pago,SUM(monto) AS monto FROM pedido_abonos
-    WHERE turno_id=? GROUP BY metodo_pago`)
+  const orderPayments = db.prepare(`SELECT metodo_pago,SUM(monto) AS monto,
+    SUM(CASE WHEN tipo_pago='DEVOLUCION_CANCELACION' THEN -monto ELSE 0 END) AS devoluciones
+    FROM pedido_abonos WHERE turno_id=? GROUP BY metodo_pago`)
   const movements = db.prepare('SELECT * FROM movimientos_caja WHERE turno_id=? ORDER BY id DESC')
 
   function openTurn(user) {
@@ -30,9 +31,11 @@ export function registerCash(api, db) {
     for (const payment of payments.all(turn.id)) totals[payment.metodo] = payment.monto
     let orderTotal = 0
     let orderCash = 0
+    let refunds = 0
     for (const payment of orderPayments.all(turn.id)) {
       totals[payment.metodo_pago] += payment.monto
       orderTotal += payment.monto
+      refunds += payment.devoluciones
       if (payment.metodo_pago === 'EFECTIVO') orderCash += payment.monto
     }
     const entries = movements.all(turn.id)
@@ -43,6 +46,7 @@ export function registerCash(api, db) {
       pagos: totals,
       abonos_pedidos: orderTotal,
       abonos_pedidos_efectivo: orderCash,
+      devoluciones_pedidos: refunds,
       gastos: expenses,
       ingresos_extra: extra,
       movimientos: entries,
@@ -132,7 +136,7 @@ export function registerCash(api, db) {
       `UPDATE turnos_caja SET estado='CERRADO',fecha_cierre=?,efectivo_real_contado=?,
       diferencia=?,observaciones=? WHERE id=?`,
     ).run(now(), counted, difference, note, turn.id)
-    return getTurn.get(turn.id)
+    return { ...summary, ...getTurn.get(turn.id) }
   })
   api.post('/turno/cierre', async (req, res) => {
     const closed = close.immediate(req.user.id, req.body)

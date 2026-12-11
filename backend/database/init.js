@@ -192,6 +192,36 @@ const migrations = [
   CREATE INDEX abonos_pedido ON pedido_abonos(pedido_id);
   CREATE INDEX abonos_turno ON pedido_abonos(turno_id);
   `,
+  `
+  ALTER TABLE pedidos_encargos ADD COLUMN costo_estimado REAL NOT NULL DEFAULT 0 CHECK(costo_estimado >= 0);
+  ALTER TABLE pedidos_encargos ADD COLUMN resolucion_cancelacion TEXT DEFAULT NULL
+    CHECK(resolucion_cancelacion IN ('DEVUELTO','RETENIDO'));
+  ALTER TABLE pedidos_encargos ADD COLUMN turno_cancelacion_id INTEGER DEFAULT NULL REFERENCES turnos_caja(id);
+
+  -- SQLite exige reconstruir la tabla para permitir devoluciones en las restricciones de monto y tipo.
+  CREATE TABLE pedido_abonos_nuevo (
+    id INTEGER PRIMARY KEY,
+    pedido_id INTEGER NOT NULL REFERENCES pedidos_encargos(id),
+    turno_id INTEGER NOT NULL REFERENCES turnos_caja(id),
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    monto REAL NOT NULL,
+    metodo_pago TEXT NOT NULL CHECK(metodo_pago IN ('EFECTIVO','NEQUI','DAVIPLATA','TRANSFERENCIA')),
+    tipo_pago TEXT NOT NULL,
+    fecha_hora TEXT NOT NULL,
+    CHECK (
+      (tipo_pago IN ('ANTICIPO','ABONO','SALDO_ENTREGA') AND monto > 0)
+      OR (tipo_pago='DEVOLUCION_CANCELACION' AND monto < 0 AND metodo_pago='EFECTIVO')
+    )
+  );
+  INSERT INTO pedido_abonos_nuevo (id,pedido_id,turno_id,usuario_id,monto,metodo_pago,tipo_pago,fecha_hora)
+    SELECT id,pedido_id,turno_id,usuario_id,monto,metodo_pago,tipo_pago,fecha_hora FROM pedido_abonos;
+  DROP TABLE pedido_abonos;
+  ALTER TABLE pedido_abonos_nuevo RENAME TO pedido_abonos;
+  CREATE INDEX abonos_pedido ON pedido_abonos(pedido_id);
+  CREATE INDEX abonos_turno ON pedido_abonos(turno_id);
+  CREATE UNIQUE INDEX devolucion_por_pedido ON pedido_abonos(pedido_id)
+    WHERE tipo_pago='DEVOLUCION_CANCELACION';
+  `,
 ]
 
 export function openDatabase(filename = process.env.GELATO_DB || resolve('data/heladeria.db')) {

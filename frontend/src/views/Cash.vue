@@ -56,18 +56,11 @@ async function submit() {
   error.value = ''
   try {
     if (modal.value === 'cierre') {
-      const turn = store.turn
       const result = await api('/turno/cierre', 'POST', {
         efectivo_real_contado: Number(counted.value),
         observaciones: note.value,
       })
-      summary.value = {
-        ...turn,
-        ...result,
-        pagos: turn.pagos,
-        gastos: turn.gastos,
-        ingresos_extra: turn.ingresos_extra,
-      }
+      summary.value = result
       if (result.respaldo) {
         if (result.respaldo.ok)
           store.notify('Respaldo automático guardado en ' + result.respaldo.ruta)
@@ -128,7 +121,8 @@ function closeText() {
     'Cierre: ' + dateTime(s.fecha_cierre),
     '',
     'Base inicial: ' + cop(s.base_inicial),
-    'Ventas en efectivo: ' + cop(s.pagos.EFECTIVO),
+    'Cobros en efectivo: ' + cop(s.pagos.EFECTIVO + s.devoluciones_pedidos),
+    'Devoluciones de pedidos: ' + cop(s.devoluciones_pedidos),
     'Nequi: ' + cop(s.pagos.NEQUI),
     'Daviplata: ' + cop(s.pagos.DAVIPLATA),
     'Transferencias: ' + cop(s.pagos.TRANSFERENCIA),
@@ -181,8 +175,12 @@ onMounted(load)
           <span>Ventas en efectivo</span>+
           {{ cop(store.turn.pagos.EFECTIVO - (store.turn.abonos_pedidos_efectivo || 0)) }}
         </div>
-        <div v-if="store.turn.abonos_pedidos_efectivo > 0" class="pair">
-          <span>Abonos / Encargos en efectivo</span>+ {{ cop(store.turn.abonos_pedidos_efectivo) }}
+        <div v-if="store.turn.abonos_pedidos_efectivo + store.turn.devoluciones_pedidos > 0" class="pair">
+          <span>Abonos / Encargos en efectivo</span>
+          + {{ cop(store.turn.abonos_pedidos_efectivo + store.turn.devoluciones_pedidos) }}
+        </div>
+        <div v-if="store.turn.devoluciones_pedidos" class="pair">
+          <span>Devoluciones de pedidos</span>− {{ cop(store.turn.devoluciones_pedidos) }}
         </div>
         <div class="pair"><span>Ingresos extra</span>+ {{ cop(store.turn.ingresos_extra) }}</div>
         <div class="pair"><span>Gastos</span>− {{ cop(store.turn.gastos) }}</div>
@@ -196,8 +194,8 @@ onMounted(load)
           <span>{{ payments[method] }}</span
           ><b>{{ cop(store.turn.pagos[method]) }}</b>
         </div>
-        <div v-if="store.turn.abonos_pedidos > 0" class="pair total">
-          <span>Abonos / Encargos cobrados</span><b>{{ cop(store.turn.abonos_pedidos) }}</b>
+        <div v-if="store.turn.abonos_pedidos" class="pair total">
+          <span>Abonos netos de encargos</span><b>{{ cop(store.turn.abonos_pedidos) }}</b>
         </div>
       </section>
     </div>
@@ -277,7 +275,11 @@ onMounted(load)
       <div class="close-summary">
         <div class="pair"><span>Base inicial</span><b>{{ cop(summary.base_inicial) }}</b></div>
         <div class="pair">
-          <span>Ventas en efectivo</span><b>{{ cop(summary.pagos.EFECTIVO) }}</b>
+          <span>Cobros en efectivo</span>
+          <b>{{ cop(summary.pagos.EFECTIVO + summary.devoluciones_pedidos) }}</b>
+        </div>
+        <div v-if="summary.devoluciones_pedidos" class="pair">
+          <span>Devoluciones de pedidos</span><b>− {{ cop(summary.devoluciones_pedidos) }}</b>
         </div>
         <div class="pair"><span>Nequi</span><b>{{ cop(summary.pagos.NEQUI) }}</b></div>
         <div class="pair"><span>Daviplata</span><b>{{ cop(summary.pagos.DAVIPLATA) }}</b></div>

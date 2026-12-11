@@ -332,16 +332,24 @@ watch(query, load, { immediate: true })
       <section class="panel income-statement">
         <div class="section-heading">
           <h2>Estado de Resultados</h2>
-          <small>Desglose real: ventas, costo de insumos, caja y gastos operativos.</small>
+          <small>Ventas, insumos, gastos y mermas del período.</small>
         </div>
         <div class="statement-rows">
           <div class="pair">
             <span>Ventas totales</span>
             <b>{{ cop(report.resumen.ventas) }}</b>
           </div>
+          <small v-if="report.resumen.anticipos_retenidos" class="pair">
+            Anticipos retenidos incluidos en ventas
+            <span>{{ cop(report.resumen.anticipos_retenidos) }}</span>
+          </small>
+          <small v-if="report.resumen.devoluciones_pedidos" class="pair">
+            Devoluciones de pedidos descontadas de ventas
+            <span>{{ cop(report.resumen.devoluciones_pedidos) }}</span>
+          </small>
           <div class="pair">
             <span>− Costo de insumos</span>
-            <span>− {{ cop(report.resumen.costo_insumos) }}</span>
+            <span>{{ cop(-report.resumen.costo_insumos) }}</span>
           </div>
           <div class="pair statement-subtotal">
             <b>= Utilidad bruta</b>
@@ -354,6 +362,10 @@ watch(query, load, { immediate: true })
           <div class="pair">
             <span>− Gastos operativos (Arriendo/Servicios/Nómina)</span>
             <span>− {{ cop(report.resumen.gastos_operativos) }}</span>
+          </div>
+          <div class="pair">
+            <span>− Costo de mermas (derretido/vencido)</span>
+            <span>− {{ cop(report.resumen.costo_mermas) }}</span>
           </div>
           <div class="pair total">
             <b>= Ganancia neta real</b>

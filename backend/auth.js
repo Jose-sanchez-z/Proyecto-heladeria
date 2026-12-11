@@ -39,6 +39,10 @@ export function registerAuth(api, db) {
     return authorized
   }
 
+  function adminPin(value) {
+    return authorizePin('anulacion', value, admins.all())
+  }
+
   function token(req) {
     return req.headers.cookie?.match(/(?:^|;\s*)gelato_session=([a-f0-9]{64})(?:;|$)/)?.[1]
   }
@@ -65,6 +69,7 @@ export function registerAuth(api, db) {
     req.user = raw && findSession.get(digest(raw), Date.now())
     if (!req.user)
       return res.status(401).json({ code: 'SESSION_REQUIRED', error: 'Inicia sesión para continuar.' })
+    req.authorizeAdminPin = adminPin
     next()
   })
   api.get('/sesion', (req, res) => res.json(req.user))
@@ -120,5 +125,5 @@ export function registerAuth(api, db) {
     res.json(saveUser.immediate(routeId(req), req.body)),
   )
 
-  return { requireAdmin, adminPin: (value) => authorizePin('anulacion', value, admins.all()) }
+  return { requireAdmin, adminPin }
 }

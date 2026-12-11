@@ -26,6 +26,7 @@ const newForm = ref({
   fecha_entrega: todayLocal(),
   hora_entrega: '15:00',
   total_pedido: '',
+  costo_estimado: 0,
   anticipo: 0,
   metodo_pago: 'EFECTIVO',
   notas: '',
@@ -38,6 +39,11 @@ const payForm = ref({
 })
 
 const cancelPin = ref('')
+const resolution = ref('')
+const deliveryCost = ref(0)
+const deliver = computed(
+  () => payForm.value.marcar_entregado && payForm.value.monto === selectedOrder.value?.saldo_pendiente,
+)
 
 const stateLabels = {
   PENDIENTE: 'Pendiente',
@@ -92,6 +98,7 @@ function openNewModal() {
     fecha_entrega: todayLocal(),
     hora_entrega: '15:00',
     total_pedido: '',
+    costo_estimado: 0,
     anticipo: 0,
     metodo_pago: 'EFECTIVO',
     notas: '',
@@ -107,6 +114,7 @@ function openPayModal(order) {
     metodo_pago: 'EFECTIVO',
     marcar_entregado: true,
   }
+  deliveryCost.value = order.costo_estimado
   modal.value = 'abonar'
 }
 
@@ -114,6 +122,7 @@ function openCancelModal(order) {
   selectedOrder.value = order
   error.value = ''
   cancelPin.value = ''
+  resolution.value = ''
   modal.value = 'cancelar'
 }
 
@@ -148,7 +157,10 @@ async function submitPay() {
     const payload = {
       monto: Number(payForm.value.monto) || 0,
       metodo_pago: payForm.value.metodo_pago,
-      marcar_entregado: payForm.value.marcar_entregado,
+      marcar_entregado: deliver.value,
+      ...(deliver.value && deliveryCost.value !== selectedOrder.value.costo_estimado
+        ? { costo_estimado: deliveryCost.value }
+        : {}),
     }
     await api(`/pedidos/${selectedOrder.value.id}/abonar`, 'POST', payload)
     await store.refreshTurn()
@@ -180,6 +192,12 @@ async function markReady(order) {
   }
 }
 
+function closeCancelModal() {
+  cancelPin.value = ''
+  resolution.value = ''
+  modal.value = ''
+}
+
 async function submitCancel() {
   if (busy.value || !selectedOrder.value) return
   busy.value = true
@@ -187,17 +205,24 @@ async function submitCancel() {
   try {
     await api(`/pedidos/${selectedOrder.value.id}/estado`, 'PATCH', {
       estado: 'CANCELADO',
-      ...(selectedOrder.value.total_abonado > 0 && !store.admin
-        ? { pin_admin: cancelPin.value }
+      ...(selectedOrder.value.total_abonado > 0
+        ? {
+            pin_admin: cancelPin.value,
+            resolucion_cancelacion: resolution.value,
+            total_abonado: selectedOrder.value.total_abonado,
+          }
         : {}),
     })
     modal.value = ''
     store.notify('Pedido cancelado.')
     await load()
     emit('orders-changed')
+    await store.refreshTurn().catch((e) => store.notify(e.message, 'error'))
   } catch (e) {
     error.value = e.message
+    if (e.status === 409) await load()
   } finally {
+    cancelPin.value = ''
     busy.value = false
   }
 }
@@ -319,7 +344,11 @@ onMounted(load)
         <p class="order-desc">{{ order.descripcion_pedido }}</p>
         <small v-if="order.notas" class="order-notes">Notas: {{ order.notas }}</small>
 
-        <div class="order-progress-wrap">
+        <p v-if="order.resolucion_cancelacion">
+          {{ order.resolucion_cancelacion === 'DEVUELTO' ? 'Devuelto al cliente' : 'Anticipo retenido' }}
+          · {{ cop(order.total_abonado) }} · Turno #{{ order.turno_cancelacion_id }}
+        </p>
+        <div v-else-if="order.estado !== 'CANCELADO'" class="order-progress-wrap">
           <div class="order-progress-bar">
             <i :style="{ width: progressPct(order) + '%' }"></i>
           </div>
@@ -357,7 +386,12 @@ onMounted(load)
             <Wallet :size="15" />
             {{ order.saldo_pendiente > 0 ? 'Cobrar saldo y entregar' : 'Entregar pedido' }}
           </button>
-          <button class="btn secondary small" type="button" @click="copyWhatsApp(order)">
+          <button
+            v-if="order.estado !== 'CANCELADO'"
+            class="btn secondary small"
+            type="button"
+            @click="copyWhatsApp(order)"
+          >
             <Copy :size="15" /> WhatsApp
           </button>
           <button
@@ -428,6 +462,16 @@ onMounted(load)
               :max="newForm.total_pedido || undefined"
               step="1"
           /></label>
+          <label class="span-all">
+            Costo estimado de insumos (COP, opcional)
+            <input
+              v-model.number="newForm.costo_estimado"
+              type="number"
+              min="0"
+              step="1"
+              :max="newForm.total_pedido || undefined"
+            />
+          </label>
           <label v-if="Number(newForm.anticipo) > 0" class="span-all"
             >Método de pago del anticipo<select v-model="newForm.metodo_pago">
               <option v-for="(label, key) in payments" :key="key" :value="key">
@@ -488,15 +532,26 @@ onMounted(load)
           >
           <label class="check-row"
             ><input
-              v-model="payForm.marcar_entregado"
+              :checked="deliver"
+              @change="payForm.marcar_entregado = $event.target.checked"
               type="checkbox"
               :disabled="Number(payForm.monto) < selectedOrder.saldo_pendiente"
             />Marcar como entregado al cobrar</label
           >
         </template>
+        <label v-if="deliver">
+          Costo estimado de insumos (COP, opcional)
+          <input
+            v-model.number="deliveryCost"
+            type="number"
+            min="0"
+            step="1"
+            :max="selectedOrder.total_pedido"
+          />
+        </label>
         <p v-if="error" class="form-error">{{ error }}</p>
         <button class="btn primary full" :disabled="busy">
-          {{ payForm.marcar_entregado ? 'Confirmar cobro y entrega' : 'Registrar abono' }}
+          {{ deliver ? 'Confirmar cobro y entrega' : 'Registrar abono' }}
         </button>
       </form>
     </Modal>
@@ -506,7 +561,7 @@ onMounted(load)
       title="Cancelar pedido"
       :description="`#${selectedOrder.id} · ${selectedOrder.cliente_nombre}`"
       :busy="busy"
-      @close="modal = ''"
+      @close="closeCancelModal"
     >
       <form @submit.prevent="submitCancel">
         <p>
@@ -516,7 +571,24 @@ onMounted(load)
             >.
           </template>
         </p>
-        <label v-if="selectedOrder.total_abonado > 0 && !store.admin"
+        <fieldset v-if="selectedOrder.total_abonado > 0" class="cancel-options" :disabled="busy">
+          <legend>Destino del anticipo</legend>
+          <label class="check-row">
+            <input v-model="resolution" type="radio" name="resolucion" value="DEVUELTO" required />
+            <span>
+              Devolver anticipo al cliente ({{ cop(selectedOrder.total_abonado) }})
+              <small class="block">Sale del efectivo del turno actual y revierte el ingreso.</small>
+            </span>
+          </label>
+          <label class="check-row">
+            <input v-model="resolution" type="radio" name="resolucion" value="RETENIDO" required />
+            <span>
+              Retener anticipo por cancelación ({{ cop(selectedOrder.total_abonado) }})
+              <small class="block">El dinero se conserva como penalidad por cancelación.</small>
+            </span>
+          </label>
+        </fieldset>
+        <label v-if="selectedOrder.total_abonado > 0"
           >PIN de administración<input
             v-model="cancelPin"
             type="password"
@@ -527,8 +599,25 @@ onMounted(load)
             autocomplete="off"
         /></label>
         <p v-if="error" class="form-error">{{ error }}</p>
-        <button class="btn danger full" :disabled="busy">Confirmar cancelación</button>
+        <button
+          class="btn danger full"
+          :disabled="busy || (selectedOrder.total_abonado > 0 && !resolution)"
+        >
+          Confirmar cancelación
+        </button>
       </form>
     </Modal>
   </main>
 </template>
+
+<style scoped>
+.cancel-options input[type='radio'] {
+  flex: 0 0 18px;
+  width: 18px;
+  min-height: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--primary);
+}
+</style>

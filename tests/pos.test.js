@@ -396,7 +396,7 @@ test('La migración incremental conserva los datos existentes', async (t) => {
 
     const migrated = openDatabase(filename)
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 7)
+      assert.equal(migrated.pragma('user_version', { simple: true }), 8)
       assert.ok(
         migrated
           .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pedidos_encargos'")
@@ -861,6 +861,9 @@ test('Control de fechas de vencimiento y reporte detallado de mermas', async (t)
   const report = await admin('/reportes')
   assert.equal(report.reporte_mermas.total_eventos, 2)
   assert.equal(report.reporte_mermas.total_costo, meltedCost + expiredCost)
+  assert.equal(report.resumen.costo_mermas, meltedCost + expiredCost)
+  assert.equal(report.resumen.utilidad_bruta, 0)
+  assert.equal(report.resumen.ganancia_neta, -(meltedCost + expiredCost))
   assert.deepEqual(
     report.reporte_mermas.por_causa.map((row) => ({
       causa: row.causa,
@@ -881,9 +884,13 @@ test('Control de fechas de vencimiento y reporte detallado de mermas', async (t)
   const filteredByCashier = await admin('/reportes?empleado=2')
   assert.equal(filteredByCashier.reporte_mermas.total_eventos, 0)
   assert.equal(filteredByCashier.reporte_mermas.total_costo, 0)
+  assert.equal(filteredByCashier.resumen.costo_mermas, 0)
+  assert.equal(filteredByCashier.resumen.ganancia_neta, 0)
 
   const csv = String(await admin('/reportes/csv'))
   assert.match(csv, /Control de mermas/)
+  assert.ok(csv.includes(`"− Costo de mermas (derretido/vencido)","${meltedCost + expiredCost}"`))
+  assert.ok(csv.includes(`= Ganancia neta real","-${meltedCost + expiredCost}"`))
   assert.match(csv, /Helado derretido/)
   assert.match(csv, /Producto vencido/)
 })
@@ -1057,6 +1064,151 @@ test('Pedidos y encargos con anticipo en un turno y cobro de saldo en otro', asy
   const cancelled = await cashier('/pedidos/' + otherOrder.id + '/estado', 'PATCH', {
     estado: 'CANCELADO',
     pin_admin: '1234',
+    resolucion_cancelacion: 'RETENIDO',
   })
   assert.equal(cancelled.estado, 'CANCELADO')
+})
+
+const encargo = {
+  cliente_nombre: 'Andrea',
+  descripcion_pedido: 'Torta de helado',
+  fecha_entrega: '2030-05-10',
+  total_pedido: 60000,
+  anticipo: 20000,
+  metodo_pago: 'EFECTIVO',
+}
+const devolucion = {
+  estado: 'CANCELADO',
+  pin_admin: '1234',
+  resolucion_cancelacion: 'DEVUELTO',
+}
+
+test('Las cancelaciones de pedidos y las anulaciones de ventas comparten el bloqueo de PIN', async (t) => {
+  const { cashier, admin } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 30000 }, 201)
+  await admin('/turno', 'POST', { base_inicial: 0 }, 201)
+  const sale = await cashier('/ventas', 'POST', mixedSale(), 201)
+  const order = await cashier('/pedidos', 'POST', encargo, 201)
+  const path = '/pedidos/' + order.id + '/estado'
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await cashier(path, 'PATCH', { ...devolucion, pin_admin: '0000' }, 401)
+  }
+  await cashier(path, 'PATCH', devolucion, 429)
+  await admin(path, 'PATCH', devolucion, 429)
+  await cashier('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Error' }, 429)
+  assert.equal((await cashier('/pedidos')).pedidos[0].estado, 'PENDIENTE')
+  assert.equal((await cashier('/turno')).total_efectivo_esperado, 54000)
+})
+
+test('El costo del encargo se prorratea por abono y se puede completar al entregar', async (t) => {
+  const { cashier, admin, db } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  for (const costo_estimado of [-1, 60001]) {
+    await cashier('/pedidos', 'POST', { ...encargo, costo_estimado }, 400)
+  }
+  const order = await cashier('/pedidos', 'POST', { ...encargo, costo_estimado: 24000 }, 201)
+  const first = await admin('/reportes')
+  assert.equal(first.resumen.ventas, 20000)
+  assert.equal(first.resumen.costo_insumos, 8000)
+  assert.equal(first.resumen.utilidad_bruta, 12000)
+  assert.equal(first.resumen.ganancia_neta, 12000)
+
+  const pay = '/pedidos/' + order.id + '/abonar'
+  const delivery = { monto: 40000, metodo_pago: 'NEQUI', marcar_entregado: true }
+  await cashier(pay, 'POST', { ...delivery, costo_estimado: 60001 }, 400)
+  db.prepare('UPDATE pedido_abonos SET fecha_hora=? WHERE pedido_id=?')
+    .run('2024-01-01T12:00:00Z', order.id)
+  await cashier(pay, 'POST', delivery)
+  const second = await admin('/reportes')
+  assert.equal(second.resumen.ventas, 40000)
+  assert.equal(second.resumen.costo_insumos, 16000)
+  assert.equal(second.resumen.ganancia_neta, 24000)
+  const full = await admin('/reportes?desde=2024-01-01')
+  assert.equal(full.resumen.costo_insumos, 24000)
+  const paid = await cashier('/pedidos', 'POST', { ...encargo, anticipo: 60000 }, 201)
+  assert.equal(paid.costo_estimado, 0)
+  await cashier('/pedidos/' + paid.id + '/abonar', 'POST', {
+    marcar_entregado: true,
+    costo_estimado: 18000,
+  })
+  assert.equal((await admin('/reportes')).resumen.costo_insumos, 34000)
+})
+
+test('La devolución de $20.000 descuenta el turno actual una sola vez y respeta el cierre previo', async (t) => {
+  const { cashier, admin } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const order = await cashier('/pedidos', 'POST', { ...encargo, costo_estimado: 21000 }, 201)
+  const path = '/pedidos/' + order.id + '/estado'
+  await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 20000 })
+  await cashier(path, 'PATCH', devolucion, 409)
+  const turn = await admin('/turno', 'POST', { base_inicial: 30000 }, 201)
+  await admin(path, 'PATCH', { ...devolucion, pin_admin: '' }, 400)
+  await admin(path, 'PATCH', { estado: 'CANCELADO', pin_admin: '1234' }, 400)
+  await admin(path, 'PATCH', { ...devolucion, resolucion_cancelacion: 'OTRA' }, 400)
+  await admin(path, 'PATCH', { ...devolucion, total_abonado: 10000 }, 409)
+  assert.equal((await admin('/turno')).total_efectivo_esperado, 30000)
+  const cancelled = await admin(path, 'PATCH', devolucion)
+  assert.equal(cancelled.resolucion_cancelacion, 'DEVUELTO')
+  assert.equal(cancelled.turno_cancelacion_id, turn.id)
+  assert.equal(cancelled.saldo_pendiente, 0)
+  assert.equal(cancelled.abonos.length, 2)
+  assert.equal(cancelled.abonos[1].tipo_pago, 'DEVOLUCION_CANCELACION')
+  assert.equal(cancelled.abonos[1].monto, -20000)
+  assert.equal(cancelled.abonos[1].turno_id, turn.id)
+  await admin(path, 'PATCH', devolucion, 409)
+  assert.equal((await cashier('/turnos'))[0].total_efectivo_esperado, 20000)
+  const current = await admin('/turno')
+  assert.equal(current.devoluciones_pedidos, 20000)
+  assert.equal(current.total_efectivo_esperado, 10000)
+  const report = await admin('/reportes')
+  assert.equal(report.resumen.efectivo, 10000)
+  assert.equal(report.resumen.ventas, 0)
+  assert.equal(report.resumen.costo_insumos, 0)
+  assert.equal(report.resumen.ganancia_neta, 0)
+  assert.equal(report.pagos.EFECTIVO, 0)
+  assert.equal((await admin('/reportes?empleado=1')).resumen.ventas, -20000)
+  const closed = await admin('/turno/cierre', 'POST', { efectivo_real_contado: 10000 })
+  assert.equal(closed.diferencia, 0)
+  assert.equal(closed.devoluciones_pedidos, 20000)
+})
+
+test('Retener $20.000 conserva el ingreso sin generar un egreso ni duplicar el cobro', async (t) => {
+  const { cashier, admin } = await setup(t)
+  const turn = await cashier('/turno', 'POST', { base_inicial: 30000 }, 201)
+  const order = await cashier('/pedidos', 'POST', encargo, 201)
+  const result = await cashier('/pedidos/' + order.id + '/estado', 'PATCH', {
+    ...devolucion,
+    resolucion_cancelacion: 'RETENIDO',
+  })
+  assert.equal(result.resolucion_cancelacion, 'RETENIDO')
+  assert.equal(result.turno_cancelacion_id, turn.id)
+  assert.equal(result.abonos.length, 1)
+  const current = await cashier('/turno')
+  assert.equal(current.total_efectivo_esperado, 50000)
+  assert.equal(current.devoluciones_pedidos, 0)
+  const report = await admin('/reportes')
+  assert.equal(report.resumen.ventas, 20000)
+  assert.equal(report.resumen.anticipos_retenidos, 20000)
+  assert.equal(report.pagos.EFECTIVO, 20000)
+  assert.equal(report.resumen.ganancia_neta, 20000)
+})
+
+test('Una devolución en otra fecha revierte todos los abonos en efectivo y su costo proporcional', async (t) => {
+  const { cashier, admin, db } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 50000 }, 201)
+  const order = await cashier('/pedidos', 'POST', { ...encargo, costo_estimado: 30000 }, 201)
+  await cashier('/pedidos/' + order.id + '/abonar', 'POST', { monto: 10000, metodo_pago: 'NEQUI' })
+  db.prepare('UPDATE pedido_abonos SET fecha_hora=? WHERE pedido_id=?')
+    .run('2024-03-02T12:00:00Z', order.id)
+  await cashier('/pedidos/' + order.id + '/estado', 'PATCH', devolucion)
+  const day = await admin('/reportes')
+  assert.equal(day.resumen.ventas, -30000)
+  assert.equal(day.resumen.costo_insumos, -15000)
+  assert.equal(day.resumen.ganancia_neta, -15000)
+  const full = await admin('/reportes?desde=2024-03-02')
+  assert.equal(full.resumen.ventas, 0)
+  assert.equal(full.resumen.costo_insumos, 0)
+  assert.equal(full.pagos.NEQUI, 10000)
+  assert.equal(full.pagos.EFECTIVO, -10000)
+  assert.equal((await cashier('/turno')).total_efectivo_esperado, 40000)
 })

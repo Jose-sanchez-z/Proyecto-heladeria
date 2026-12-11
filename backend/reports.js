@@ -213,7 +213,11 @@ export function registerReports(api, db, requireAdmin) {
   const paid = db.prepare(`SELECT p.metodo,SUM(p.monto) AS monto FROM venta_pagos p
     JOIN ventas v ON v.id=p.venta_id WHERE ${doc} AND v.estado='COMPLETADA' GROUP BY p.metodo`)
   const orderAbonosSum = db.prepare(
-    `SELECT COALESCE(SUM(v.monto),0) AS total FROM pedido_abonos v WHERE ${doc}`,
+    `SELECT COALESCE(SUM(v.monto),0) AS total,
+       COALESCE(SUM(v.monto * p.costo_estimado / p.total_pedido),0) AS costo,
+       COALESCE(SUM(CASE WHEN p.resolucion_cancelacion='RETENIDO' THEN v.monto ELSE 0 END),0) AS retenido,
+       COALESCE(SUM(CASE WHEN v.tipo_pago='DEVOLUCION_CANCELACION' THEN -v.monto ELSE 0 END),0) AS devuelto
+     FROM pedido_abonos v JOIN pedidos_encargos p ON p.id=v.pedido_id WHERE ${doc}`,
   )
   const orderAbonosByMethod = db.prepare(
     `SELECT v.metodo_pago AS metodo,SUM(v.monto) AS monto FROM pedido_abonos v WHERE ${doc} GROUP BY v.metodo_pago`,
@@ -271,9 +275,11 @@ export function registerReports(api, db, requireAdmin) {
     const history = selected.all(...range)
     const completed = history.filter((row) => row.estado === 'COMPLETADA')
     const ventasProductos = completed.reduce((sum, row) => sum + row.total, 0)
-    const { total: abonosPedidos } = orderAbonosSum.get(...range)
-    const ventas = rounded(ventasProductos + abonosPedidos)
-    const cogs = completed.reduce((sum, row) => sum + row.costo_insumos, 0)
+    // El ajuste negativo revierte el ingreso y su costo proporcional en la fecha de devolución.
+    const abonos = orderAbonosSum.get(...range)
+    const ventas = rounded(ventasProductos + abonos.total)
+    const cogs = rounded(completed.reduce((sum, row) => sum + row.costo_insumos, abonos.costo))
+    const waste = buildWasteReport(range)
     const utilidadBruta = rounded(ventas - cogs)
     const { gastos: gastosCaja } = costs.get(...range)
     const { total: gastosOperativos } = opExpensesSum.get(...dayRange(range))
@@ -281,13 +287,17 @@ export function registerReports(api, db, requireAdmin) {
     return {
       history,
       ventas,
-      abonos_pedidos: rounded(abonosPedidos),
-      costo_insumos: rounded(cogs),
+      abonos_pedidos: rounded(abonos.total),
+      anticipos_retenidos: abonos.retenido,
+      devoluciones_pedidos: abonos.devuelto,
+      costo_insumos: cogs,
+      reporte_mermas: waste,
+      costo_mermas: waste.total_costo,
       utilidad_bruta: utilidadBruta,
       gastos_caja: rounded(gastosCaja),
       gastos_operativos: rounded(gastosOperativos),
       gastos: totalGastos,
-      ganancia_neta: rounded(utilidadBruta - totalGastos),
+      ganancia_neta: rounded(utilidadBruta - totalGastos - waste.total_costo),
     }
   }
 
@@ -495,6 +505,9 @@ export function registerReports(api, db, requireAdmin) {
       resumen: {
         ventas: statement.ventas,
         abonos_pedidos: statement.abonos_pedidos,
+        anticipos_retenidos: statement.anticipos_retenidos,
+        devoluciones_pedidos: statement.devoluciones_pedidos,
+        costo_mermas: statement.costo_mermas,
         efectivo,
         digital: statement.ventas - payments.EFECTIVO,
         costo_insumos: statement.costo_insumos,
@@ -513,7 +526,7 @@ export function registerReports(api, db, requireAdmin) {
         },
       },
       gastos_por_categoria: expensesByCategory(range),
-      reporte_mermas: buildWasteReport(range),
+      reporte_mermas: statement.reporte_mermas,
       ...behavior,
       pagos: payments,
       productos: top(products),
@@ -572,7 +585,7 @@ export function registerReports(api, db, requireAdmin) {
       paymentMap.set(row.metodo, (paymentMap.get(row.metodo) ?? 0) + row.monto)
     const totals = [...paymentMap.entries()].map(([metodo, monto]) => ({ metodo, monto }))
     const categories = expensesByCategory(range)
-    const waste = buildWasteReport(range)
+    const waste = statement.reporte_mermas
     const profitability = buildProfitability(items.all(...range))
     const table = [
       ['Venta', 'Fecha (Colombia)', 'Empleado', 'Estado', 'Total COP', 'Costo insumos COP'],
@@ -587,13 +600,16 @@ export function registerReports(api, db, requireAdmin) {
       [],
       ['Estado de resultados', 'Monto COP'],
       ['Ventas completadas', statement.ventas],
+      ['Anticipos retenidos incluidos en ventas', statement.anticipos_retenidos],
+      ['Devoluciones de pedidos descontadas de ventas', statement.devoluciones_pedidos],
       ...totals.map((row) => [row.metodo, row.monto]),
       ['Costo de insumos vendidos', statement.costo_insumos],
       ['Utilidad bruta', statement.utilidad_bruta],
       ['Gastos de caja', statement.gastos_caja],
       ['Gastos operativos', statement.gastos_operativos],
       ['Total gastos', statement.gastos],
-      ['Ganancia neta', statement.ganancia_neta],
+      ['− Costo de mermas (derretido/vencido)', statement.costo_mermas],
+      ['= Ganancia neta real', statement.ganancia_neta],
       [],
       ['Gastos por categoría'],
       ['Categoría', 'Monto COP'],
