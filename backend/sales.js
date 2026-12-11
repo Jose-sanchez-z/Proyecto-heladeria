@@ -23,7 +23,7 @@ export function registerSales(api, db, inventory, cash, auth, promotions) {
     'SELECT metodo,monto,referencia FROM venta_pagos WHERE venta_id=? ORDER BY id',
   )
   const consumption = db.prepare(
-    "SELECT insumo_id,cantidad FROM movimientos_inventario WHERE venta_id=? AND tipo='VENTA'",
+    "SELECT id,insumo_id,cantidad FROM movimientos_inventario WHERE venta_id=? AND tipo='VENTA'",
   )
   const detail = ({ detalle_personalizacion, ...row }) => ({
     ...row,
@@ -231,6 +231,7 @@ export function registerSales(api, db, inventory, cash, auth, promotions) {
         sale: id,
         type: 'AJUSTE_MANUAL',
         amount: -row.cantidad,
+        reversalOf: row.id,
         reason: `Anulación de venta #${id}: ${reason}`,
       })
     cash.refreshTurn(sale.turno_id)

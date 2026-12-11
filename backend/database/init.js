@@ -222,29 +222,62 @@ const migrations = [
   CREATE UNIQUE INDEX devolucion_por_pedido ON pedido_abonos(pedido_id)
     WHERE tipo_pago='DEVOLUCION_CANCELACION';
   `,
+  null, // Índice 8 reservado. Esta rama pasa de la versión 8 a la 10.
+  `
+  CREATE TABLE insumo_lotes (
+    id INTEGER PRIMARY KEY,
+    insumo_id INTEGER NOT NULL REFERENCES insumos(id),
+    cantidad_inicial REAL NOT NULL CHECK(cantidad_inicial > 0),
+    cantidad_disponible REAL NOT NULL CHECK(cantidad_disponible >= 0),
+    costo_unitario REAL NOT NULL CHECK(costo_unitario >= 0),
+    fecha_vencimiento TEXT DEFAULT NULL,
+    fecha_ingreso TEXT NOT NULL
+  );
+  CREATE INDEX lotes_activos ON insumo_lotes(insumo_id,fecha_vencimiento,id)
+    WHERE cantidad_disponible > 0;
+  INSERT INTO insumo_lotes
+    (insumo_id,cantidad_inicial,cantidad_disponible,costo_unitario,fecha_vencimiento,fecha_ingreso)
+    SELECT id,stock_actual,stock_actual,costo_unitario,fecha_vencimiento,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM insumos WHERE stock_actual > 0;
+
+  CREATE TABLE movimiento_lotes (
+    movimiento_id INTEGER NOT NULL REFERENCES movimientos_inventario(id),
+    lote_id INTEGER NOT NULL REFERENCES insumo_lotes(id),
+    cantidad REAL NOT NULL CHECK(cantidad > 0),
+    PRIMARY KEY (movimiento_id,lote_id)
+  );
+
+  ALTER TABLE gastos_operativos ADD COLUMN estado TEXT NOT NULL DEFAULT 'ACTIVO'
+    CHECK(estado IN ('ACTIVO','ANULADO'));
+  ALTER TABLE gastos_operativos ADD COLUMN motivo_anulacion TEXT DEFAULT NULL;
+  ALTER TABLE gastos_operativos ADD COLUMN anulado_por_id INTEGER DEFAULT NULL REFERENCES usuarios(id);
+  ALTER TABLE gastos_operativos ADD COLUMN fecha_anulacion TEXT DEFAULT NULL;
+  `,
 ]
 
 export function openDatabase(filename = process.env.GELATO_DB || resolve('data/heladeria.db')) {
   if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true })
   const db = new Database(filename)
-  db.pragma('journal_mode = WAL')
-  db.pragma('foreign_keys = OFF')
   try {
+    db.pragma('journal_mode = WAL')
+    db.pragma('foreign_keys = OFF')
     db.transaction(() => {
       const version = db.pragma('user_version', { simple: true })
       if (version > migrations.length)
         throw new Error('La base de datos pertenece a una versión más reciente.')
       for (const [index, sql] of migrations.entries()) {
-        if (index < version) continue
+        if (index < version || sql === null) continue
         db.exec(sql)
         if (index === 0) seed(db, hashPin)
         db.pragma(`user_version = ${index + 1}`)
       }
     }).immediate()
-  } finally {
     db.pragma('foreign_keys = ON')
+    return db
+  } catch (error) {
+    db.close()
+    throw error
   }
-  return db
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

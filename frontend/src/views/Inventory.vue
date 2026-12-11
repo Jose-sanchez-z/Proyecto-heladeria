@@ -17,6 +17,7 @@ import { api, usePos } from '../store.js'
 import {
   categories,
   cop,
+  dateOnly,
   dateTime,
   movementNames,
   pictures,
@@ -241,7 +242,7 @@ function edit(kind, item) {
       cantidad: '',
       costo_unitario: item.costo_unitario,
       cubetas: false,
-      fecha_vencimiento: item.fecha_vencimiento || '',
+      fecha_vencimiento: '',
       causa_merma: 'DERRETIDO',
       motivo: '',
     }
@@ -503,13 +504,20 @@ onMounted(load)
                   ></i>
                 </div>
                 <small>Mín. {{ quantity(s.stock_minimo) }}</small>
+                <details v-if="s.lotes_activos.length">
+                  <summary>Lotes activos ({{ s.lotes_activos.length }})</summary>
+                  <small v-for="lot in s.lotes_activos" :key="lot.id">
+                    #{{ lot.id }} · {{ quantity(lot.cantidad_disponible) }} {{ units[s.unidad_medida] }}
+                    · {{ lot.fecha_vencimiento ? 'Vence el ' + dateOnly(lot.fecha_vencimiento) : 'Sin fecha' }}
+                  </small>
+                </details>
               </td>
               <td>
                 <span class="forecast-badge" :class="'level-' + s.nivel_alerta">
                   {{ coverageLabel(s) }}
                 </span>
                 <small v-if="s.consumo_diario > 0">
-                  Prom. {{ quantity(s.consumo_diario) }} {{ units[s.unidad_medida] }}/día
+                  Prom. {{ quantity(s.consumo_diario) }} {{ units[s.unidad_medida] }}/día con ventas
                 </small>
                 <small v-else>Sin ventas en 14 días</small>
               </td>
@@ -736,7 +744,7 @@ onMounted(load)
             <label v-if="form.tipo === 'SABOR_HELADO'"
               >Color del sabor<input v-model="form.color_hex" type="color"
             /></label>
-            <label
+            <label v-if="!form.stock_actual"
               >Fecha de vencimiento (opcional)<input v-model="form.fecha_vencimiento" type="date"
             /></label>
             <label class="check-row"><input v-model="form.activo" type="checkbox" />Insumo activo</label>
@@ -891,6 +899,10 @@ onMounted(load)
                 v-model="form.fecha_vencimiento"
                 type="date"
             /></label>
+            <small v-if="modal === 'surtido'" class="span-all">
+              Cada surtido crea un nuevo lote. El costo unitario se calcula por promedio ponderado
+              con las existencias actuales. Se consume primero el lote que vence antes.
+            </small>
             <label v-if="modal === 'merma'" class="span-all"
               >Causa de la merma<select v-model="form.causa_merma">
                 <option v-for="(label, key) in wasteCauses" :key="key" :value="key">

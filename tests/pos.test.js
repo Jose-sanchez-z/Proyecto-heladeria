@@ -378,6 +378,8 @@ test('La migración incremental conserva los datos existentes', async (t) => {
   const filename = join(dir, 'heladeria.db')
   try {
     const legacy = openDatabase(filename)
+    legacy.exec('DROP TABLE movimiento_lotes')
+    legacy.exec('DROP TABLE insumo_lotes')
     legacy.exec('DROP TABLE configuracion')
     legacy.exec('DROP TABLE promociones')
     legacy.exec('DROP TABLE gastos_operativos')
@@ -396,7 +398,11 @@ test('La migración incremental conserva los datos existentes', async (t) => {
 
     const migrated = openDatabase(filename)
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 8)
+      assert.equal(migrated.pragma('user_version', { simple: true }), 10)
+      assert.deepEqual(
+        migrated.prepare('SELECT cantidad_inicial,cantidad_disponible FROM insumo_lotes WHERE insumo_id=1').all(),
+        [{ cantidad_inicial: 77, cantidad_disponible: 77 }],
+      )
       assert.ok(
         migrated
           .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pedidos_encargos'")
@@ -726,8 +732,18 @@ test('Categorías de gastos, gastos operativos y estado de resultados real', asy
     201,
   )
   assert.equal((await admin('/gastos-operativos')).length, 3)
-  await admin('/gastos-operativos/' + mistake.id, 'DELETE')
-  assert.equal((await admin('/gastos-operativos')).length, 2)
+  const route = '/gastos-operativos/' + mistake.id
+  await admin(route, 'DELETE', undefined, 400)
+  await admin(route, 'DELETE', { motivo: '  abc  ' }, 400)
+  await admin(route, 'DELETE', { motivo: 'Registro duplicado' })
+  await admin(route, 'DELETE', { motivo: 'Otro motivo' }, 409)
+  const expenses = await admin('/gastos-operativos')
+  assert.equal(expenses.length, 3)
+  const voided = expenses.find((item) => item.id === mistake.id)
+  assert.equal(voided.estado, 'ANULADO')
+  assert.equal(voided.motivo_anulacion, 'Registro duplicado')
+  assert.equal(voided.anulado_por_id, 1)
+  assert.ok(Date.parse(voided.fecha_anulacion))
   await cashier('/gastos-operativos/' + rent.id, 'DELETE', undefined, 403)
 
   const turnAfterOperating = await cashier('/turno')
@@ -755,7 +771,8 @@ test('Categorías de gastos, gastos operativos y estado de resultados real', asy
   assert.match(csv, /Estado de resultados/)
   assert.match(csv, /Utilidad bruta/)
   assert.match(csv, /Gastos de caja/)
-  assert.match(csv, /Gastos operativos/)
+  assert.ok(csv.includes('"Gastos operativos","23000"'))
+  assert.doesNotMatch(csv, /99999/)
   assert.match(csv, /Gastos por categoría/)
   assert.match(csv, /Nómina y pagos a empleados/)
 })
@@ -1058,7 +1075,7 @@ test('Pedidos y encargos con anticipo en un turno y cobro de saldo en otro', asy
   await cashier(
     '/pedidos/' + otherOrder.id + '/estado',
     'PATCH',
-    { estado: 'CANCELADO', pin_admin: '0000' },
+    { estado: 'CANCELADO', pin_admin: '0000', resolucion_cancelacion: 'RETENIDO' },
     401,
   )
   const cancelled = await cashier('/pedidos/' + otherOrder.id + '/estado', 'PATCH', {
@@ -1211,4 +1228,151 @@ test('Una devolución en otra fecha revierte todos los abonos en efectivo y su c
   assert.equal(full.pagos.NEQUI, 10000)
   assert.equal(full.pagos.EFECTIVO, -10000)
   assert.equal((await cashier('/turno')).total_efectivo_esperado, 40000)
+})
+
+test('El surtido pondera el costo y cada salida respeta el vencimiento de los lotes', async (t) => {
+  const { admin, cashier, db } = await setup(t)
+  const path = '/insumos/11/movimientos'
+  const move = (tipo, cantidad, extra = {}) =>
+    admin(path, 'POST', { tipo, cantidad, motivo: 'Prueba de lotes', ...extra })
+  const lots = async () => {
+    const { insumos } = await admin('/inventario')
+    const supply = insumos.find((s) => s.id === 11)
+    const { lotes_activos } = supply
+    assert.equal(supply.stock_actual, lotes_activos.reduce((sum, l) => sum + l.cantidad_disponible, 0))
+    assert.equal(supply.fecha_vencimiento, lotes_activos[0]?.fecha_vencimiento ?? null)
+    return lotes_activos.map((l) => [l.fecha_vencimiento, l.cantidad_disponible])
+  }
+  await move('AJUSTE_MANUAL', -90)
+  const later = '2032-07-15'
+  const earlier = '2032-05-10'
+  const first = await move('COMPRA_PROVEEDOR', 5, { costo_unitario: 1000, fecha_vencimiento: later })
+  assert.equal(first.costo_unitario, 1000)
+  const second = await move('COMPRA_PROVEEDOR', 2, { costo_unitario: 1600, fecha_vencimiento: earlier })
+  assert.equal(second.costo_unitario, 1171.43)
+  assert.equal(second.fecha_vencimiento, earlier)
+  assert.deepEqual(
+    db.prepare('SELECT costo_unitario FROM insumo_lotes WHERE insumo_id=11 AND cantidad_disponible>0 ORDER BY id').pluck().all(),
+    [1000, 1600],
+  )
+  await move('AJUSTE_MANUAL', 2)
+  await move('MERMA_DERRETIDO', 1)
+  assert.deepEqual(await lots(), [[earlier, 1], [later, 5], [null, 2]])
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const order = mixedSale()
+  order.items[0].sabores = [11, 11]
+  const sale = await cashier('/ventas', 'POST', order, 201)
+  assert.deepEqual(await lots(), [[later, 4], [null, 2]])
+  await admin('/ventas/' + sale.id + '/anulacion', 'POST', { pin: '1234', motivo: 'Corrección' })
+  assert.deepEqual(await lots(), [[earlier, 1], [later, 5], [null, 2]])
+  await move('AJUSTE_MANUAL', -6)
+  assert.deepEqual(await lots(), [[null, 2]])
+})
+
+test('El pronóstico cuenta días con ventas de toda la tienda en horario colombiano', async (t) => {
+  const { admin, cashier, db } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const sell = async (key, offset, hour, flavor) => {
+    const day = new Date(Date.now() - (offset * 24 + 5) * 3600000).toISOString().slice(0, 10)
+    const order = mixedSale()
+    order.solicitud_id = key
+    order.items[0].sabores = [flavor, flavor]
+    const sale = await cashier('/ventas', 'POST', order, 201)
+    db.prepare('UPDATE ventas SET fecha_hora=? WHERE id=?').run(day + 'T' + hour + ':00:00.000Z', sale.id)
+    return sale.id
+  }
+  await sell('fuera-periodo', 14, '18', 11)
+  await sell('primera-venta', 10, '23', 11)
+  await sell('mismo-dia-local', 9, '04', 11)
+  await sell('otro-sabor', 3, '15', 12)
+  const cancelled = await sell('anulada', 1, '12', 11)
+  await admin('/ventas/' + cancelled + '/anulacion', 'POST', { pin: '1234', motivo: 'Error' })
+  const { insumos } = await admin('/inventario')
+  assert.equal(insumos.find((s) => s.id === 11).consumo_diario, 2)
+  assert.equal(insumos.find((s) => s.id === 12).consumo_diario, 1)
+})
+
+test('Solo administración restaura copias válidas y puede recuperar el estado anterior', async (t) => {
+  const { admin, cashier, db, dir } = await setup(t)
+  const restore = '/respaldos/restaurar'
+  await cashier('/respaldos', 'GET', undefined, 403)
+  await cashier(restore, 'POST', { archivo: 'prueba.db' }, 403)
+  assert.deepEqual((await admin('/respaldos')).respaldos, [])
+  for (const [ruta_respaldo, expected] of [
+    ['C:\\Datos', false], ['E:\\Copias', true], [join(dir, 'OneDrive'), true], [dir, false],
+  ]) {
+    await admin('/configuracion', 'PUT', { ruta_respaldo })
+    assert.equal((await admin('/respaldos')).es_ruta_externa_o_nube, expected)
+  }
+  const folder = join(dir, 'copias')
+  await admin('/configuracion', 'PUT', { ruta_respaldo: folder, nombre_negocio: 'Original' })
+  await cashier('/turno', 'POST', { base_inicial: 10000 }, 201)
+  await cashier('/ventas', 'POST', mixedSale(), 201)
+  const result = await admin('/configuracion/respaldo-ahora', 'POST', {})
+  assert.equal(result.ok, true)
+  const { respaldos, ruta_respaldos } = await admin('/respaldos')
+  assert.equal(ruta_respaldos, folder)
+  assert.equal(respaldos.length, 1)
+  const { archivo } = respaldos[0]
+  assert.equal(join(folder, archivo), result.ruta)
+  await admin('/configuracion', 'PUT', { nombre_negocio: 'Actual' })
+  await cashier('/ventas', 'POST', { ...mixedSale(), solicitud_id: 'otra-venta' }, 201)
+  await writeFile(join(folder, 'roto.db'), 'archivo corrupto')
+  for (const name of ['../heladeria.db', '..\\heladeria.db', 'roto.db', 'nota.txt'])
+    await admin(restore, 'POST', { archivo: name }, 400)
+  assert.equal((await admin('/configuracion')).nombre_negocio, 'Actual')
+  const { respaldo_preventivo } = await admin(restore, 'POST', { archivo })
+  assert.match(respaldo_preventivo, /^pre-restore-\d{8}-\d{6}\.db$/)
+  const previous = new Database(join(folder, respaldo_preventivo), { readonly: true })
+  try {
+    assert.equal(previous.pragma('integrity_check', { simple: true }), 'ok')
+    assert.equal(previous.prepare('SELECT nombre_negocio FROM configuracion').pluck().get(), 'Actual')
+    assert.equal(previous.prepare('SELECT count(*) FROM ventas').pluck().get(), 2)
+  } finally {
+    previous.close()
+  }
+  assert.equal(db.prepare('SELECT count(*) FROM sesiones').pluck().get(), 0)
+  await admin('/inventario', 'GET', undefined, 401)
+  await admin('/sesion', 'POST', { usuario_id: 1, pin: '1234' })
+  assert.equal((await admin('/configuracion')).nombre_negocio, 'Original')
+  assert.equal((await admin('/reportes')).resumen.ventas, 10000)
+  await admin(restore, 'POST', { archivo: respaldo_preventivo })
+  assert.equal((await admin('/configuracion')).nombre_negocio, 'Actual')
+  assert.equal(db.prepare('SELECT count(*) FROM ventas').pluck().get(), 2)
+  assert.deepEqual(db.pragma('foreign_key_check'), [])
+})
+
+test('Restaurar una copia de versión 8 migra sus saldos sin cambiar el archivo original', async (t) => {
+  const { admin, db, dir } = await setup(t)
+  const archivo = 'anterior.db'
+  const filename = join(dir, archivo)
+  const legacy = openDatabase(filename)
+  try {
+    legacy.exec(`
+      DROP TABLE movimiento_lotes;
+      DROP TABLE insumo_lotes;
+      ALTER TABLE gastos_operativos DROP COLUMN fecha_anulacion;
+      ALTER TABLE gastos_operativos DROP COLUMN anulado_por_id;
+      ALTER TABLE gastos_operativos DROP COLUMN motivo_anulacion;
+      ALTER TABLE gastos_operativos DROP COLUMN estado;
+      UPDATE insumos SET stock_actual=43,costo_unitario=1350,fecha_vencimiento='2031-05-07' WHERE id=11;
+      INSERT INTO gastos_operativos (usuario_id,categoria,concepto,monto,fecha_gasto,fecha_registro)
+        VALUES (1,'OTROS','Gasto anterior',17000,'2026-02-01','2026-02-01T12:00:00Z');
+      PRAGMA user_version = 8;
+    `)
+  } finally {
+    legacy.close()
+  }
+  await admin('/respaldos/restaurar', 'POST', { archivo })
+  assert.deepEqual(
+    db.prepare('SELECT cantidad_disponible,costo_unitario,fecha_vencimiento FROM insumo_lotes WHERE insumo_id=11').get(),
+    { cantidad_disponible: 43, costo_unitario: 1350, fecha_vencimiento: '2031-05-07' },
+  )
+  assert.equal(db.prepare('SELECT estado FROM gastos_operativos').pluck().get(), 'ACTIVO')
+  const source = new Database(filename, { readonly: true })
+  try {
+    assert.equal(source.pragma('user_version', { simple: true }), 8)
+  } finally {
+    source.close()
+  }
 })

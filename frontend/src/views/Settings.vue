@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   DatabaseBackup,
   FolderOpen,
@@ -25,6 +25,41 @@ const uploading = ref(false)
 const picking = ref(false)
 const testing = ref(false)
 const backupMessage = ref('')
+const backups = ref(null)
+const backupError = ref('')
+const restoring = ref('')
+const unsavedFolder = computed(() =>
+  form.value.ruta_respaldo.trim() !== (store.config.ruta_respaldo || ''),
+)
+
+async function loadBackups() {
+  backupError.value = ''
+  try {
+    backups.value = await api('/respaldos')
+  } catch (err) {
+    backups.value = null
+    backupError.value = err.message
+  }
+}
+onMounted(loadBackups)
+
+async function restore(file) {
+  if (restoring.value || testing.value || busy.value || unsavedFolder.value) return
+  if (!window.confirm(`¿Restaurar ${file.archivo} del ${dateTime(file.fecha)}? Se reemplazarán los datos actuales.`)) return
+  if (!window.confirm('Se guardará una copia preventiva y se cerrarán todas las sesiones. ¿Confirmas la restauración?')) return
+  restoring.value = file.archivo
+  backupError.value = ''
+  try {
+    const result = await api('/respaldos/restaurar', 'POST', { archivo: file.archivo })
+    window.alert('Restauración completa. Copia preventiva guardada en la misma carpeta como ' +
+      result.respaldo_preventivo + '. Vuelve a iniciar sesión.')
+    window.location.reload()
+  } catch (err) {
+    backupError.value = err.message
+    restoring.value = ''
+  }
+}
+
 const lastBackupDate = computed(() =>
   form.value.ultimo_respaldo_fecha ? dateTime(form.value.ultimo_respaldo_fecha) : 'Sin registrar',
 )
@@ -102,6 +137,7 @@ async function save() {
   try {
     store.config = { ...store.config, ...(await api('/configuracion', 'PUT', payload())) }
     form.value = defaults(store.config)
+    await loadBackups()
     store.notify('Configuración guardada.')
   } catch (err) {
     error.value = err.message
@@ -143,6 +179,7 @@ async function testBackup() {
     const result = await api('/configuracion/respaldo-ahora', 'POST', {})
     store.config = { ...store.config, ...(await api('/configuracion')) }
     form.value = defaults(store.config)
+    await loadBackups()
     if (result.ok) {
       backupMessage.value = 'Respaldo guardado en ' + result.ruta
       store.notify('Copia de respaldo creada correctamente.')
@@ -252,7 +289,7 @@ async function testBackup() {
               v-model="form.ruta_respaldo"
               maxlength="500"
               autocomplete="off"
-              placeholder="Predeterminada: Documentos/Respaldos_GelatoPOS"
+              :placeholder="backups?.ruta_respaldos || 'Carpeta predeterminada'"
             />
             <button
               type="button"
@@ -265,7 +302,7 @@ async function testBackup() {
           </span>
           <small>
             Puedes usar una carpeta local, una memoria USB o una carpeta sincronizada con Google
-            Drive / OneDrive. Si la dejas vacía se usa Documentos/Respaldos_GelatoPOS.
+            Drive / OneDrive. Deja el campo vacío para usar la carpeta predeterminada.
           </small>
         </label>
         <div class="backup-status">
@@ -276,17 +313,46 @@ async function testBackup() {
           <button
             type="button"
             class="btn secondary small"
-            :disabled="testing"
+            :disabled="testing || busy || !!restoring"
             @click="testBackup"
           >
             <RefreshCw :size="15" /> {{ testing ? 'Comprobando…' : 'Probar respaldo ahora' }}
           </button>
         </div>
         <p v-if="backupMessage" class="backup-message">{{ backupMessage }}</p>
+        <p v-if="backupError" class="form-error" role="alert">{{ backupError }}</p>
+        <template v-if="backups">
+          <aside v-if="!backups.es_ruta_externa_o_nube" class="backup-warning">
+            <b>Protege tus datos ante robo o daño del computador.</b>
+            Guarda los respaldos en una carpeta sincronizada con Google Drive o OneDrive,
+            o en una memoria USB.
+          </aside>
+          <h3>Copias disponibles</h3>
+          <small class="saved-folder">{{ backups.ruta_respaldos }}</small>
+          <p v-if="unsavedFolder">Guarda la nueva carpeta antes de restaurar una copia.</p>
+          <p v-else-if="!backups.respaldos.length">Todavía no hay copias en esta carpeta.</p>
+          <ul v-else class="backup-list">
+            <li v-for="file in backups.respaldos" :key="file.archivo">
+              <div>
+                <b>{{ file.archivo }}</b>
+                <small>{{ dateTime(file.fecha) }} · {{ Math.ceil(file.bytes / 1024) }} KB</small>
+              </div>
+              <button
+                class="btn secondary small"
+                type="button"
+                :disabled="busy || testing || !!restoring || uploading"
+                :aria-label="'Restaurar ' + file.archivo"
+                @click="restore(file)"
+              >
+                {{ restoring === file.archivo ? 'Restaurando…' : 'Restaurar' }}
+              </button>
+            </li>
+          </ul>
+        </template>
       </section>
       <p v-if="error" class="form-error">{{ error }}</p>
       <div class="settings-actions">
-        <button class="btn primary" :disabled="busy || uploading">
+        <button class="btn primary" :disabled="busy || uploading || testing || !!restoring">
           <Save :size="17" /> {{ busy ? 'Guardando…' : 'Guardar cambios' }}
         </button>
       </div>
@@ -418,6 +484,35 @@ async function testBackup() {
   padding: 9px 12px;
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+.backup-warning {
+  margin-top: 16px;
+  padding: 12px;
+  border-radius: 10px;
+  background: #fff5d9;
+  color: #70460e;
+}
+.backup-warning b, .backup-list small {
+  display: block;
+}
+h3 {
+  margin: 20px 0 4px;
+}
+.saved-folder, .backup-list b {
+  overflow-wrap: anywhere;
+}
+.backup-list {
+  padding: 0;
+  max-height: 340px;
+  overflow: auto;
+}
+.backup-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
 }
 @media (max-width: 900px) {
   .settings-grid {

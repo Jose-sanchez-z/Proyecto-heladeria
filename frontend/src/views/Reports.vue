@@ -8,7 +8,7 @@ import {
   Download,
   Plus,
   ShieldAlert,
-  Trash2,
+  Ban,
   TriangleAlert,
 } from 'lucide-vue-next'
 import { api, usePos } from '../store.js'
@@ -41,8 +41,8 @@ const period = ref('dia'),
   showExpenseModal = ref(false),
   savingExpense = ref(false),
   expenseError = ref(''),
-  confirmDeleteId = ref(null),
-  deletingId = ref(null),
+  expenseToVoid = ref(null),
+  voidReason = ref(''),
   expenseForm = ref({
     fecha_gasto: todayLocal(),
     categoria: 'ARRIENDO',
@@ -69,7 +69,6 @@ async function load() {
     if (id === request) {
       report.value = result
       operatingExpenses.value = expenses
-      confirmDeleteId.value = null
       error.value = ''
     }
   } catch (e) {
@@ -110,22 +109,24 @@ async function submitExpense() {
     savingExpense.value = false
   }
 }
-async function removeExpense(id) {
-  if (confirmDeleteId.value !== id) {
-    confirmDeleteId.value = id
-    return
-  }
-  if (deletingId.value) return
-  deletingId.value = id
+function openVoidModal(item) {
+  voidReason.value = ''
+  expenseError.value = ''
+  expenseToVoid.value = item
+}
+async function voidExpense() {
+  if (savingExpense.value || voidReason.value.length < 4) return
+  savingExpense.value = true
+  expenseError.value = ''
   try {
-    await api('/gastos-operativos/' + id, 'DELETE')
-    confirmDeleteId.value = null
-    store.notify('Gasto operativo eliminado.')
+    await api('/gastos-operativos/' + expenseToVoid.value.id, 'DELETE', { motivo: voidReason.value })
+    expenseToVoid.value = null
+    store.notify('Gasto operativo anulado.')
     await load()
   } catch (e) {
-    store.notify(e.message, 'error')
+    expenseError.value = e.message
   } finally {
-    deletingId.value = null
+    savingExpense.value = false
   }
 }
 const categoryRows = computed(() =>
@@ -403,7 +404,7 @@ watch(query, load, { immediate: true })
         <div class="section-heading">
           <div>
             <h2>Gastos operativos del período ({{ operatingExpenses.length }})</h2>
-            <small>Total acumulado: {{ cop(report.resumen.gastos_operativos) }}</small>
+            <small>Total de gastos activos: {{ cop(report.resumen.gastos_operativos) }}</small>
           </div>
           <button
             class="btn secondary small"
@@ -441,14 +442,12 @@ watch(query, load, { immediate: true })
                     <b>{{ cop(item.monto) }}</b>
                   </td>
                   <td class="row-actions">
-                    <button
-                      class="btn secondary small"
-                      type="button"
-                      :disabled="deletingId === item.id"
-                      @click="removeExpense(item.id)"
-                    >
-                      <Trash2 :size="15" />
-                      {{ confirmDeleteId === item.id ? 'Confirmar' : 'Eliminar' }}
+                    <div v-if="item.estado === 'ANULADO'" class="voided-expense">
+                      <strong>Anulado</strong>
+                      <small>{{ item.motivo_anulacion }}</small>
+                    </div>
+                    <button v-else class="btn secondary small" type="button" @click="openVoidModal(item)">
+                      <Ban :size="15" /> Anular
                     </button>
                   </td>
                 </tr>
@@ -621,6 +620,24 @@ watch(query, load, { immediate: true })
       </section>
     </template>
     <Modal
+      v-if="expenseToVoid"
+      title="Anular gasto operativo"
+      :description="expenseToVoid.concepto + ' · ' + cop(expenseToVoid.monto)"
+      :busy="savingExpense"
+      @close="expenseToVoid = null"
+    >
+      <form @submit.prevent="voidExpense">
+        <label>Motivo de anulación (mínimo 4 caracteres)
+          <textarea v-model.trim="voidReason" required minlength="4" maxlength="300" rows="3"></textarea>
+        </label>
+        <p>El registro quedará en el historial y se excluirá del total de gastos.</p>
+        <p v-if="expenseError" class="form-error">{{ expenseError }}</p>
+        <button class="btn primary" :disabled="savingExpense || voidReason.length < 4">
+          Confirmar anulación
+        </button>
+      </form>
+    </Modal>
+    <Modal
       v-if="showExpenseModal"
       title="Registrar gasto fijo"
       description="Registra gastos pagados por administración sin afectar el efectivo del cajón."
@@ -667,6 +684,18 @@ watch(query, load, { immediate: true })
   </main>
 </template>
 <style scoped>
+.voided-expense {
+  max-width: 240px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.voided-expense strong {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 12px;
+  background: #fbe6e8;
+  color: #982137;
+}
 .statement-rows {
   display: grid;
   gap: 0.45rem;

@@ -201,8 +201,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
       <div v-if="stockAlerts.length" class="stock-alert" role="status">
         <TriangleAlert :size="18" />
         <div>
-          <b>Alerta de stock:</b>
-          <span>{{ alertSummary }}</span>
+          <b>Alerta de stock:</b> <span>{{ alertSummary }}</span>
         </div>
         <button class="btn secondary small" type="button" @click="openStockDetail">
           Ver detalle

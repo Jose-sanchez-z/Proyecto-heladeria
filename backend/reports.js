@@ -240,10 +240,10 @@ export function registerReports(api, db, requireAdmin) {
   const cashExpensesByCat = db.prepare(`SELECT v.categoria,COALESCE(SUM(v.monto),0) AS total
     FROM movimientos_caja v WHERE ${doc} AND v.tipo='GASTO' GROUP BY v.categoria`)
   const opExpensesSum = db.prepare(
-    'SELECT COALESCE(SUM(monto),0) AS total FROM gastos_operativos WHERE fecha_gasto>=? AND fecha_gasto<?',
+    "SELECT COALESCE(SUM(monto),0) AS total FROM gastos_operativos WHERE estado='ACTIVO' AND fecha_gasto>=? AND fecha_gasto<?",
   )
   const opExpensesByCat = db.prepare(
-    'SELECT categoria,COALESCE(SUM(monto),0) AS total FROM gastos_operativos WHERE fecha_gasto>=? AND fecha_gasto<? GROUP BY categoria',
+    "SELECT categoria,COALESCE(SUM(monto),0) AS total FROM gastos_operativos WHERE estado='ACTIVO' AND fecha_gasto>=? AND fecha_gasto<? GROUP BY categoria",
   )
   const opExpensesList = db.prepare(`SELECT g.*,u.nombre AS usuario FROM gastos_operativos g
     JOIN usuarios u ON u.id=g.usuario_id WHERE g.fecha_gasto>=? AND g.fecha_gasto<?
@@ -252,7 +252,8 @@ export function registerReports(api, db, requireAdmin) {
     (usuario_id,categoria,concepto,monto,metodo_pago,fecha_gasto,fecha_registro) VALUES (?,?,?,?,?,?,?)`)
   const getOpExpense = db.prepare(`SELECT g.*,u.nombre AS usuario FROM gastos_operativos g
     JOIN usuarios u ON u.id=g.usuario_id WHERE g.id=?`)
-  const deleteOpExpense = db.prepare('DELETE FROM gastos_operativos WHERE id=?')
+  const voidOpExpense = db.prepare(`UPDATE gastos_operativos SET estado='ANULADO',
+    motivo_anulacion=?,anulado_por_id=?,fecha_anulacion=? WHERE id=? AND estado='ACTIVO'`)
   const wasteRows = db.prepare(`SELECT v.id,v.insumo_id,i.nombre AS insumo,i.unidad_medida,
     v.cantidad,v.motivo,v.fecha_hora,COALESCE(v.causa_merma,'DERRETIDO') AS causa_merma,
     v.costo_total,u.nombre AS empleado
@@ -570,8 +571,11 @@ export function registerReports(api, db, requireAdmin) {
 
   api.delete('/gastos-operativos/:id', requireAdmin, (req, res) => {
     const id = routeId(req)
-    const result = deleteOpExpense.run(id)
-    check(result.changes > 0, 'Gasto operativo no encontrado.', 404)
+    const reason = string(req.body?.motivo, 'Motivo', 300)
+    check(reason.length >= 4, 'El motivo debe tener al menos 4 caracteres.')
+    check(getOpExpense.get(id), 'Gasto operativo no encontrado.', 404)
+    const result = voidOpExpense.run(reason, req.user.id, now(), id)
+    check(result.changes, 'El gasto ya está anulado.', 409)
     res.json({ ok: true, id })
   })
 

@@ -1669,7 +1669,7 @@ input[type='color'] {
   background: #fff9ed;
   border-radius: 12px;
   padding: 10px 12px;
-  margin-bottom: 14px;
+  margin-block: 14px;
   font-size: 13px;
   line-height: 1.4;
 }

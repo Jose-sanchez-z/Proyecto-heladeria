@@ -31,23 +31,17 @@ function forecastLevel(stock, minimum, days) {
 
 export function enrichWithForecast(db, insumos) {
   if (!insumos.length) return []
-  const sales = db
-    .prepare(
-      `SELECT insumo_id,SUM(cantidad) AS total,MIN(fecha_hora) AS primera
-      FROM movimientos_inventario
-      WHERE tipo='VENTA' AND fecha_hora >= datetime('now','-14 days')
-      GROUP BY insumo_id`,
+  const sales = db.prepare(`WITH ventas_periodo AS (
+      SELECT id,date(fecha_hora,'-5 hours') AS dia FROM ventas
+      WHERE estado='COMPLETADA' AND fecha_hora>=? AND fecha_hora<?
     )
-    .all()
+    SELECT m.insumo_id,-SUM(m.cantidad) AS total,
+      (SELECT COUNT(DISTINCT dia) FROM ventas_periodo) AS dias
+    FROM movimientos_inventario m JOIN ventas_periodo v ON v.id=m.venta_id
+    WHERE m.tipo='VENTA' GROUP BY m.insumo_id`)
+    .all(localDay(1 - FORECAST_DAYS) + 'T05:00:00.000Z', localDay(1) + 'T05:00:00.000Z')
   const daily = new Map(
-    sales.map((row) => {
-      const first = Date.parse(row.primera)
-      const elapsed = Number.isFinite(first)
-        ? Math.max(0, Date.now() - first) / 86400000
-        : 0
-      const activeDays = Math.min(FORECAST_DAYS, Math.max(1, Math.ceil(elapsed)))
-      return [row.insumo_id, Math.round((Math.abs(row.total) / activeDays) * 10) / 10]
-    }),
+    sales.map(({ insumo_id, total, dias }) => [insumo_id, Math.round((total / Math.max(1, dias)) * 10) / 10]),
   )
   const todayMs = Date.parse(localDay() + 'T00:00:00Z')
   return insumos.map((supply) => {
@@ -80,6 +74,26 @@ export function enrichWithForecast(db, insumos) {
   })
 }
 
+const activeLots = `SELECT id,insumo_id,cantidad_disponible,fecha_vencimiento FROM insumo_lotes
+  WHERE cantidad_disponible>0`
+const fefoOrder = 'fecha_vencimiento IS NULL,fecha_vencimiento,id'
+
+function consumeLotsFEFO(db, insumoId, cantidadAConsumir) {
+  const lots = db.prepare(`${activeLots} AND insumo_id=? ORDER BY ${fefoOrder}`).all(insumoId)
+  const deduct = db.prepare('UPDATE insumo_lotes SET cantidad_disponible=? WHERE id=?')
+  const allocations = []
+  let remaining = cantidadAConsumir
+  for (const lot of lots) {
+    const cantidad = Math.min(remaining, lot.cantidad_disponible)
+    deduct.run(rounded(lot.cantidad_disponible - cantidad), lot.id)
+    allocations.push({ lote_id: lot.id, cantidad })
+    remaining = rounded(remaining - cantidad)
+    if (!remaining) break
+  }
+  check(!remaining, 'Las existencias de los lotes no coinciden con el inventario.', 409)
+  return allocations
+}
+
 export function registerInventory(api, db, requireAdmin) {
   const supplyById = db.prepare('SELECT * FROM insumos WHERE id=?')
   const productById = db.prepare('SELECT * FROM productos WHERE id=?')
@@ -88,6 +102,17 @@ export function registerInventory(api, db, requireAdmin) {
   const inventoryChange = db.prepare(`INSERT INTO movimientos_inventario
     (insumo_id,usuario_id,venta_id,tipo,cantidad,motivo,fecha_hora,causa_merma,costo_total)
     VALUES (?,?,?,?,?,?,?,?,?)`)
+
+  const addLot = db.prepare(`INSERT INTO insumo_lotes
+    (insumo_id,cantidad_inicial,cantidad_disponible,costo_unitario,fecha_vencimiento,fecha_ingreso)
+    VALUES (?,?,?,?,?,?)`)
+  const recordLot = db.prepare('INSERT INTO movimiento_lotes (movimiento_id,lote_id,cantidad) VALUES (?,?,?)')
+  const originalLots = db.prepare('SELECT lote_id,cantidad FROM movimiento_lotes WHERE movimiento_id=?')
+  const restoreLot = db.prepare(`UPDATE insumo_lotes SET cantidad_disponible=ROUND(cantidad_disponible+?,3)
+    WHERE id=? AND insumo_id=?`)
+  const updateStock = db.prepare(`UPDATE insumos SET stock_actual=?,costo_unitario=?,
+    fecha_vencimiento=(SELECT MIN(fecha_vencimiento) FROM insumo_lotes
+      WHERE insumo_id=insumos.id AND cantidad_disponible>0) WHERE id=?`)
 
   function moveStock({
     id,
@@ -100,21 +125,35 @@ export function registerInventory(api, db, requireAdmin) {
     wasteCause = null,
     totalCost = 0,
     expiration,
+    reversalOf,
   }) {
     const supply = supplyById.get(id)
     check(supply, 'Insumo no encontrado.', 404)
     const nextStock = rounded(supply.stock_actual + amount)
     check(nextStock >= 0, `Stock insuficiente para ${supply.nombre}.`, 409)
-    if (expiration !== undefined) {
-      db.prepare(
-        'UPDATE insumos SET stock_actual=?,costo_unitario=COALESCE(?,costo_unitario),fecha_vencimiento=? WHERE id=?',
-      ).run(nextStock, cost ?? null, expiration, id)
-    } else {
-      db.prepare(
-        'UPDATE insumos SET stock_actual=?,costo_unitario=COALESCE(?,costo_unitario) WHERE id=?',
-      ).run(nextStock, cost ?? null, id)
+    let unitCost = supply.costo_unitario
+    if (type === 'COMPRA_PROVEEDOR' && cost != null) {
+      if (!supply.stock_actual) unitCost = cost
+      else if (cost > 0) {
+        const value = supply.stock_actual * unitCost + amount * cost
+        unitCost = Math.round((value / nextStock) * 100) / 100
+      }
     }
-    inventoryChange.run(id, user, sale, type, amount, reason, now(), wasteCause, totalCost)
+
+    const timestamp = now()
+    let lots = reversalOf ? originalLots.all(reversalOf) : []
+    if (amount < 0) {
+      lots = consumeLotsFEFO(db, id, -amount)
+    } else if (lots.length) {
+      for (const lot of lots) restoreLot.run(lot.cantidad, lot.lote_id, id)
+    } else {
+      // Las ventas anteriores a la migración no tienen asignaciones de lote.
+      const lot = addLot.run(id, amount, amount, cost ?? unitCost, expiration ?? null, timestamp)
+      lots = [{ lote_id: lot.lastInsertRowid, cantidad: amount }]
+    }
+    updateStock.run(nextStock, unitCost, id)
+    const movement = inventoryChange.run(id, user, sale, type, amount, reason, timestamp, wasteCause, totalCost)
+    for (const lot of lots) recordLot.run(movement.lastInsertRowid, lot.lote_id, lot.cantidad)
   }
 
   function productList(includeInactive = false) {
@@ -160,12 +199,17 @@ export function registerInventory(api, db, requireAdmin) {
     check(result.changes, 'Sabor no encontrado.', 404)
     res.json({ id, activo: active })
   })
-  api.get('/inventario', requireAdmin, (req, res) =>
-    res.json({
-      insumos: enrichWithForecast(db, db.prepare('SELECT * FROM insumos ORDER BY id').all()),
-      productos: productList(true),
-    }),
-  )
+  api.get('/inventario', requireAdmin, (req, res) => {
+    const insumos = enrichWithForecast(db, db.prepare('SELECT * FROM insumos ORDER BY id').all())
+    const bySupply = new Map()
+    for (const supply of insumos) {
+      supply.lotes_activos = []
+      bySupply.set(supply.id, supply.lotes_activos)
+    }
+    for (const { insumo_id, ...lot } of db.prepare(`${activeLots} ORDER BY insumo_id,${fefoOrder}`).iterate())
+      bySupply.get(insumo_id).push(lot)
+    res.json({ insumos, productos: productList(true) })
+  })
 
   const saveSupply = db.transaction((id, data) => {
     const name = string(data.nombre, 'Nombre', 90)
@@ -194,7 +238,7 @@ export function registerInventory(api, db, requireAdmin) {
       )
       db.prepare(
         `UPDATE insumos SET nombre=?,stock_minimo=?,costo_unitario=?,color_hex=?,activo=?,fecha_vencimiento=? WHERE id=?`,
-      ).run(name, min, cost, color, active, expiration, id)
+      ).run(name, min, cost, color, active, previous.stock_actual > 0 ? previous.fecha_vencimiento : expiration, id)
     }
     return supplyById.get(id)
   })
