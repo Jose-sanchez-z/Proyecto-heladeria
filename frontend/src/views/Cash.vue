@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ArrowDownUp, Copy, LockKeyhole, LogOut, Wallet } from 'lucide-vue-next'
 import { api, usePos } from '../store.js'
-import { cop, dateTime, movementNames, payments } from '../format.js'
+import { cop, dateTime, expenseCategories, movementNames, payments } from '../format.js'
 import Modal from '../components/Modal.vue'
 import SalesTable from '../components/SalesTable.vue'
 const emit = defineEmits(['closed'])
@@ -12,6 +12,7 @@ const tab = ref('movimientos')
 const previous = ref([])
 const sales = ref([])
 const type = ref('GASTO')
+const category = ref('INSUMOS_MENORES')
 const concept = ref('')
 const amount = ref('')
 const counted = ref('')
@@ -42,6 +43,8 @@ async function load() {
 function open(which) {
   modal.value = which
   error.value = ''
+  type.value = 'GASTO'
+  category.value = 'INSUMOS_MENORES'
   amount.value = ''
   concept.value = ''
   counted.value = ''
@@ -65,12 +68,23 @@ async function submit() {
         gastos: turn.gastos,
         ingresos_extra: turn.ingresos_extra,
       }
+      if (result.respaldo) {
+        if (result.respaldo.ok)
+          store.notify('Respaldo automático guardado en ' + result.respaldo.ruta)
+        else
+          store.notify(
+            'El turno se cerró, pero el respaldo automático no se pudo guardar: ' +
+              (result.respaldo.error || 'carpeta no disponible.'),
+            'error',
+          )
+      }
       store.resetCart()
       modal.value = 'cierre-resumen'
       return
     }
     store.turn = await api('/turno/movimientos', 'POST', {
       tipo: type.value,
+      ...(type.value === 'GASTO' ? { categoria: category.value } : {}),
       concepto: concept.value,
       monto: Number(amount.value),
     })
@@ -163,7 +177,13 @@ onMounted(load)
       <section class="panel">
         <h2><Wallet :size="19" /> Efectivo en caja</h2>
         <div class="pair"><span>Base inicial</span>{{ cop(store.turn.base_inicial) }}</div>
-        <div class="pair"><span>Ventas en efectivo</span>+ {{ cop(store.turn.pagos.EFECTIVO) }}</div>
+        <div class="pair">
+          <span>Ventas en efectivo</span>+
+          {{ cop(store.turn.pagos.EFECTIVO - (store.turn.abonos_pedidos_efectivo || 0)) }}
+        </div>
+        <div v-if="store.turn.abonos_pedidos_efectivo > 0" class="pair">
+          <span>Abonos / Encargos en efectivo</span>+ {{ cop(store.turn.abonos_pedidos_efectivo) }}
+        </div>
         <div class="pair"><span>Ingresos extra</span>+ {{ cop(store.turn.ingresos_extra) }}</div>
         <div class="pair"><span>Gastos</span>− {{ cop(store.turn.gastos) }}</div>
         <div class="pair total">
@@ -175,6 +195,9 @@ onMounted(load)
         <div v-for="method in ['NEQUI', 'DAVIPLATA', 'TRANSFERENCIA']" :key="method" class="pair">
           <span>{{ payments[method] }}</span
           ><b>{{ cop(store.turn.pagos[method]) }}</b>
+        </div>
+        <div v-if="store.turn.abonos_pedidos > 0" class="pair total">
+          <span>Abonos / Encargos cobrados</span><b>{{ cop(store.turn.abonos_pedidos) }}</b>
         </div>
       </section>
     </div>
@@ -198,7 +221,13 @@ onMounted(load)
         <div v-for="m in store.turn.movimientos" :key="m.id" class="pair list-item">
           <div>
             <b>{{ m.concepto }}</b
-            ><small>{{ movementNames[m.tipo] }} · {{ dateTime(m.fecha_hora) }}</small>
+            ><small
+              >{{ movementNames[m.tipo]
+              }}<template v-if="m.tipo === 'GASTO' && m.categoria">
+                · {{ expenseCategories[m.categoria] ?? m.categoria }}</template
+              >
+              · {{ dateTime(m.fecha_hora) }}</small
+            >
           </div>
           <b>{{ cop(m.monto) }}</b>
         </div>
@@ -269,6 +298,10 @@ onMounted(load)
         <div class="pair">
           <span>Observaciones</span><span>{{ summary.observaciones || 'Sin observaciones' }}</span>
         </div>
+        <div v-if="summary.respaldo" class="pair">
+          <span>Respaldo automático</span>
+          <span>{{ summary.respaldo.ok ? 'Guardado' : 'No disponible' }}</span>
+        </div>
       </div>
       <div class="summary-actions">
         <button class="btn secondary" type="button" @click="copyCloseSummary">
@@ -312,6 +345,13 @@ onMounted(load)
             >Tipo<select v-model="type">
               <option value="GASTO">Gasto menor</option>
               <option value="INGRESO_EXTRA">Ingreso extra</option>
+            </select></label
+          >
+          <label v-if="type === 'GASTO'"
+            >Categoría<select v-model="category">
+              <option v-for="(label, key) in expenseCategories" :key="key" :value="key">
+                {{ label }}
+              </option>
             </select></label
           >
           <label

@@ -1,10 +1,22 @@
-import { check, choice, methods, money, now, optional, string } from './validation.js'
+import {
+  check,
+  choice,
+  expenseCategories,
+  methods,
+  money,
+  now,
+  optional,
+  string,
+} from './validation.js'
+import { createAutomaticBackup } from './backup.js'
 
 export function registerCash(api, db) {
   const current = db.prepare("SELECT * FROM turnos_caja WHERE estado='ABIERTO' AND usuario_id=?")
   const getTurn = db.prepare('SELECT * FROM turnos_caja WHERE id=?')
   const payments = db.prepare(`SELECT p.metodo,SUM(p.monto) AS monto FROM venta_pagos p
     JOIN ventas v ON v.id=p.venta_id WHERE v.turno_id=? AND v.estado='COMPLETADA' GROUP BY p.metodo`)
+  const orderPayments = db.prepare(`SELECT metodo_pago,SUM(monto) AS monto FROM pedido_abonos
+    WHERE turno_id=? GROUP BY metodo_pago`)
   const movements = db.prepare('SELECT * FROM movimientos_caja WHERE turno_id=? ORDER BY id DESC')
 
   function openTurn(user) {
@@ -16,12 +28,21 @@ export function registerCash(api, db) {
   function closeSummary(turn) {
     const totals = Object.fromEntries(methods.map((method) => [method, 0]))
     for (const payment of payments.all(turn.id)) totals[payment.metodo] = payment.monto
+    let orderTotal = 0
+    let orderCash = 0
+    for (const payment of orderPayments.all(turn.id)) {
+      totals[payment.metodo_pago] += payment.monto
+      orderTotal += payment.monto
+      if (payment.metodo_pago === 'EFECTIVO') orderCash += payment.monto
+    }
     const entries = movements.all(turn.id)
     const expenses = entries.reduce((sum, m) => sum + (m.tipo === 'GASTO' ? m.monto : 0), 0)
     const extra = entries.reduce((sum, m) => sum + (m.tipo === 'INGRESO_EXTRA' ? m.monto : 0), 0)
     return {
       ...turn,
       pagos: totals,
+      abonos_pedidos: orderTotal,
+      abonos_pedidos_efectivo: orderCash,
       gastos: expenses,
       ingresos_extra: extra,
       movimientos: entries,
@@ -80,6 +101,10 @@ export function registerCash(api, db) {
   const movement = db.transaction((user, data) => {
     const turn = openTurn(user)
     const type = choice(data.tipo, ['GASTO', 'INGRESO_EXTRA'], 'Movimiento de caja')
+    const category =
+      data.categoria === undefined || data.categoria === null || data.categoria === ''
+        ? 'INSUMOS_MENORES'
+        : choice(data.categoria, expenseCategories, 'Categoría')
     const concept = string(data.concepto, 'Concepto')
     const amount = money(data.monto, 'Monto', 1)
     check(
@@ -88,9 +113,9 @@ export function registerCash(api, db) {
       409,
     )
     db.prepare(
-      `INSERT INTO movimientos_caja (turno_id,usuario_id,tipo,concepto,monto,fecha_hora)
-      VALUES (?,?,?,?,?,?)`,
-    ).run(turn.id, user, type, concept, amount, now())
+      `INSERT INTO movimientos_caja (turno_id,usuario_id,tipo,categoria,concepto,monto,fecha_hora)
+      VALUES (?,?,?,?,?,?,?)`,
+    ).run(turn.id, user, type, category, concept, amount, now())
     return refreshTurn(turn.id)
   })
   api.post('/turno/movimientos', (req, res) =>
@@ -109,6 +134,18 @@ export function registerCash(api, db) {
     ).run(now(), counted, difference, note, turn.id)
     return getTurn.get(turn.id)
   })
-  api.post('/turno/cierre', (req, res) => res.json(close.immediate(req.user.id, req.body)))
+  api.post('/turno/cierre', async (req, res) => {
+    const closed = close.immediate(req.user.id, req.body)
+    let respaldo = null
+    try {
+      const automatic = db
+        .prepare('SELECT respaldo_auto_cierre FROM configuracion WHERE id=1')
+        .get()
+      if (automatic?.respaldo_auto_cierre === 1) respaldo = await createAutomaticBackup(db)
+    } catch {
+      respaldo = { ok: false, error: 'No se pudo guardar el respaldo automático.' }
+    }
+    res.json({ ...closed, respaldo })
+  })
   return { openTurn, refreshTurn }
 }

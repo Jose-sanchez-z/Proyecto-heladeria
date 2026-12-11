@@ -9,6 +9,13 @@ export const dateTime = (n) =>
         timeZone: 'America/Bogota',
       }).format(new Date(n))
     : '—'
+export const dateOnly = (n) =>
+  n
+    ? new Intl.DateTimeFormat('es-CO', {
+        dateStyle: 'medium',
+        timeZone: 'America/Bogota',
+      }).format(new Date(n + 'T12:00:00Z'))
+    : '—'
 export function promotionSaving(promotion, base, quantity) {
   if (!promotion || quantity <= 0) return 0
   let saving = 0
@@ -74,6 +81,22 @@ export const payments = {
   DAVIPLATA: 'Daviplata',
   TRANSFERENCIA: 'Transferencia',
 }
+export const expenseCategories = {
+  ARRIENDO: 'Arriendo',
+  SERVICIOS: 'Servicios públicos (Luz/Agua/Internet)',
+  NOMINA: 'Nómina y pagos a empleados',
+  INSUMOS_MENORES: 'Insumos menores / Hielo / Aseo',
+  MANTENIMIENTO: 'Mantenimiento y equipos',
+  MARKETING: 'Publicidad y empaques',
+  OTROS: 'Otros gastos',
+}
+export const operatingPaymentMethods = {
+  TRANSFERENCIA: 'Transferencia',
+  NEQUI: 'Nequi',
+  DAVIPLATA: 'Daviplata',
+  TARJETA: 'Tarjeta',
+  EFECTIVO_PROPIO: 'Efectivo propio',
+}
 export const units = { UNIDAD: 'unidades', BOLAS: 'bolas', GRAMOS: 'gramos', PORCION: 'porciones' }
 export const supplyTypes = {
   MATERIA_PRIMA: 'Materia prima',
@@ -87,6 +110,13 @@ export const movementNames = {
   AJUSTE_MANUAL: 'Ajuste',
   GASTO: 'Gasto',
   INGRESO_EXTRA: 'Ingreso extra',
+}
+export const wasteCauses = {
+  DERRETIDO: 'Helado derretido',
+  VENCIDO: 'Producto vencido',
+  ROTO_ACCIDENTE: 'Cono/envase roto',
+  CORTESIA: 'Cortesía/degustación',
+  OTRO: 'Otro',
 }
 export const pictures = [
   ['cono-sencillo', 'Cono sencillo'],

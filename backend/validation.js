@@ -54,6 +54,31 @@ export function boolean(value, label) {
 }
 
 export const methods = ['EFECTIVO', 'NEQUI', 'DAVIPLATA', 'TRANSFERENCIA']
+export const operatingPaymentMethods = [
+  'EFECTIVO_PROPIO',
+  'NEQUI',
+  'DAVIPLATA',
+  'TRANSFERENCIA',
+  'TARJETA',
+]
+export const expenseCategoryNames = {
+  ARRIENDO: 'Arriendo',
+  SERVICIOS: 'Servicios públicos (Luz/Agua/Internet)',
+  NOMINA: 'Nómina y pagos a empleados',
+  INSUMOS_MENORES: 'Insumos menores / Hielo / Aseo',
+  MANTENIMIENTO: 'Mantenimiento y equipos',
+  MARKETING: 'Publicidad y empaques',
+  OTROS: 'Otros gastos',
+}
+export const expenseCategories = Object.keys(expenseCategoryNames)
+export const wasteCauseNames = {
+  DERRETIDO: 'Helado derretido',
+  VENCIDO: 'Producto vencido',
+  ROTO_ACCIDENTE: 'Cono/envase roto',
+  CORTESIA: 'Cortesía/degustación',
+  OTRO: 'Otro',
+}
+export const wasteCauses = Object.keys(wasteCauseNames)
 export const categories = ['CONOS', 'COPAS', 'PALETAS', 'MALTEADAS', 'BEBIDAS', 'ADICIONES', 'COMBOS']
 export const images = [
   'cono-sencillo',
@@ -67,7 +92,22 @@ export const images = [
   'copa-triple',
 ]
 export const now = () => new Date().toISOString()
+export const localDay = (offset = 0) =>
+  new Date(Date.now() + (offset * 24 - 5) * 3600000).toISOString().slice(0, 10)
 export const money = (value, label, min = 0) => integer(value, label, min)
+export function isoDate(value, label = 'Fecha') {
+  check(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value), `${label} no es válida.`)
+  const day = new Date(value + 'T05:00:00Z')
+  check(Number.isFinite(+day) && day.toISOString().slice(0, 10) === value, `${label} no es válida.`)
+  return value
+}
+export function optionalIsoDate(value, label = 'Fecha') {
+  return value === undefined || value === null || value === '' ? null : isoDate(value, label)
+}
+export function time24(value, label = 'Hora') {
+  check(typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value), `${label} no es válida.`)
+  return value
+}
 export const pin = (value) =>
   check(typeof value === 'string' && /^\d{4}$/.test(value), 'Ingresa un PIN de cuatro dígitos.')
 export const routeId = (req) => integer(Number(req.params.id), 'Identificador')

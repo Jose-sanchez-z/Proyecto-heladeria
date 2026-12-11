@@ -1,4 +1,5 @@
 import { check } from './validation.js'
+import { createAutomaticBackup } from './backup.js'
 
 const LOGO_PREFIX = /^data:image\/(png|jpeg|webp);base64,/
 const LOGO_MAX = 280000
@@ -20,6 +21,11 @@ function logo(value) {
   return value
 }
 
+function flag(value, label) {
+  check([true, false, 0, 1].includes(value), `${label} no es válido.`)
+  return Number(value)
+}
+
 export function registerSettings(api, db) {
   const current = db.prepare('SELECT * FROM configuracion WHERE id = 1')
 
@@ -39,14 +45,21 @@ export function registerSettings(api, db) {
           text(data.direccion ?? previous.direccion ?? '', 'Dirección', 120),
           text(data.mensaje_recibo ?? previous.mensaje_recibo ?? '', 'Mensaje del recibo', 160),
           data.logo_base64 === undefined ? previous.logo_base64 : logo(data.logo_base64),
+          text(data.ruta_respaldo ?? previous.ruta_respaldo ?? '', 'Ruta de respaldo', 500),
+          data.respaldo_auto_cierre === undefined
+            ? previous.respaldo_auto_cierre
+            : flag(data.respaldo_auto_cierre, 'Respaldo automático'),
         ]
         db.prepare(
           `UPDATE configuracion SET nombre_negocio=?,eslogan=?,nit=?,telefono=?,direccion=?,
-          mensaje_recibo=?,logo_base64=? WHERE id=1`,
+          mensaje_recibo=?,logo_base64=?,ruta_respaldo=?,respaldo_auto_cierre=? WHERE id=1`,
         ).run(...values)
         return current.get()
       })
       api.put('/configuracion', requireAdmin, (req, res) => res.json(update.immediate(req.body)))
+      api.post('/configuracion/respaldo-ahora', requireAdmin, async (req, res) =>
+        res.json(await createAutomaticBackup(db)),
+      )
     },
   }
 }

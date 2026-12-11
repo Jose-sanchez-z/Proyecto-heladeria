@@ -3,17 +3,30 @@ import { onMounted, ref } from 'vue'
 import { Plus, Pencil } from 'lucide-vue-next'
 import { api, usePos } from '../store.js'
 import Modal from '../components/Modal.vue'
+const emit = defineEmits(['navigate'])
 const store = usePos()
 const users = ref([])
+const auditByUser = ref({})
 const form = ref(null)
 const error = ref('')
 const busy = ref(false)
 async function load() {
   try {
-    users.value = await api('/usuarios')
+    const [userRows, report] = await Promise.all([
+      api('/usuarios'),
+      api('/reportes?periodo=mes').catch(() => null),
+    ])
+    users.value = userRows
+    const map = {}
+    for (const row of report?.resumen_empleados ?? []) map[row.usuario_id] = row
+    auditByUser.value = map
   } catch (e) {
     store.notify(e.message, 'error')
   }
+}
+function badgeClass(audit) {
+  if (!audit || audit.alertas_count === 0) return 'status-normal'
+  return audit.estado === 'Alerta' ? 'status-alerta' : 'status-observacion'
 }
 function edit(user) {
   form.value = {
@@ -73,7 +86,24 @@ onMounted(load)
             >
           </div>
         </div>
-        <button class="btn secondary small" @click="edit(u)"><Pencil :size="15" /> Editar</button>
+        <div class="inline">
+          <span v-if="u.activo" class="audit-badge" :class="badgeClass(auditByUser[u.id])">
+            {{
+              auditByUser[u.id]?.alertas_count
+                ? `${auditByUser[u.id].alertas_count} ${auditByUser[u.id].alertas_count === 1 ? 'alerta' : 'alertas'} este mes`
+                : 'Sin novedades'
+            }}
+          </span>
+          <button
+            v-if="u.activo"
+            class="text-btn"
+            type="button"
+            @click="emit('navigate', 'reports')"
+          >
+            Ver en Reportes
+          </button>
+          <button class="btn secondary small" @click="edit(u)"><Pencil :size="15" /> Editar</button>
+        </div>
       </div>
     </section>
     <Modal

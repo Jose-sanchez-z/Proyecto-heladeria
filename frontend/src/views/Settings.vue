@@ -1,13 +1,40 @@
 <script setup>
-import { ref } from 'vue'
-import { ImagePlus, Save, Trash2, Upload } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import {
+  DatabaseBackup,
+  FolderOpen,
+  ImagePlus,
+  RefreshCw,
+  Save,
+  Trash2,
+  Upload,
+} from 'lucide-vue-next'
 import { api, usePos } from '../store.js'
+import { dateTime } from '../format.js'
 
 const store = usePos()
-const form = ref({ ...store.config })
+const defaults = (config) => ({
+  ...config,
+  ruta_respaldo: config.ruta_respaldo ?? '',
+  respaldo_auto_cierre: config.respaldo_auto_cierre ?? 1,
+})
+const form = ref(defaults(store.config))
 const error = ref('')
 const busy = ref(false)
 const uploading = ref(false)
+const picking = ref(false)
+const testing = ref(false)
+const backupMessage = ref('')
+const lastBackupDate = computed(() =>
+  form.value.ultimo_respaldo_fecha ? dateTime(form.value.ultimo_respaldo_fecha) : 'Sin registrar',
+)
+const backupStatus = computed(() => {
+  const state = form.value.ultimo_respaldo_estado
+  if (!state) return 'Todavía no se ha creado ningún respaldo.'
+  return state === 'OK'
+    ? 'El último respaldo se guardó correctamente.'
+    : 'Último error: ' + state
+})
 
 function resizeImage(file) {
   return new Promise((resolve, reject) => {
@@ -53,28 +80,80 @@ async function selectLogo(event) {
   }
 }
 
+function payload() {
+  const clean = (value) => (value ?? '').trim()
+  return {
+    nombre_negocio: clean(form.value.nombre_negocio),
+    eslogan: clean(form.value.eslogan),
+    nit: clean(form.value.nit),
+    telefono: clean(form.value.telefono),
+    direccion: clean(form.value.direccion),
+    mensaje_recibo: clean(form.value.mensaje_recibo),
+    logo_base64: form.value.logo_base64 || null,
+    ruta_respaldo: clean(form.value.ruta_respaldo),
+    respaldo_auto_cierre: form.value.respaldo_auto_cierre ? 1 : 0,
+  }
+}
+
 async function save() {
   if (busy.value || uploading.value) return
   busy.value = true
   error.value = ''
   try {
-    const clean = (value) => (value ?? '').trim()
-    const data = {
-      nombre_negocio: clean(form.value.nombre_negocio),
-      eslogan: clean(form.value.eslogan),
-      nit: clean(form.value.nit),
-      telefono: clean(form.value.telefono),
-      direccion: clean(form.value.direccion),
-      mensaje_recibo: clean(form.value.mensaje_recibo),
-      logo_base64: form.value.logo_base64 || null,
-    }
-    store.config = { ...store.config, ...(await api('/configuracion', 'PUT', data)) }
-    form.value = { ...store.config }
+    store.config = { ...store.config, ...(await api('/configuracion', 'PUT', payload())) }
+    form.value = defaults(store.config)
     store.notify('Configuración guardada.')
   } catch (err) {
     error.value = err.message
   } finally {
     busy.value = false
+  }
+}
+
+async function selectFolder() {
+  const picker = window.gelato?.selectBackupFolder
+  if (!picker) {
+    backupMessage.value =
+      'Escribe o pega la ruta de una carpeta local, una USB o una carpeta de Google Drive / OneDrive.'
+    return
+  }
+  picking.value = true
+  backupMessage.value = ''
+  try {
+    const folder = await picker()
+    if (folder) {
+      form.value.ruta_respaldo = folder
+      backupMessage.value = 'Carpeta seleccionada. Guarda los cambios para aplicarla.'
+    }
+  } catch {
+    backupMessage.value = 'No se pudo abrir el selector de carpetas.'
+  } finally {
+    picking.value = false
+  }
+}
+
+async function testBackup() {
+  if (busy.value || testing.value || uploading.value) return
+  testing.value = true
+  error.value = ''
+  backupMessage.value = ''
+  try {
+    store.config = { ...store.config, ...(await api('/configuracion', 'PUT', payload())) }
+    form.value = defaults(store.config)
+    const result = await api('/configuracion/respaldo-ahora', 'POST', {})
+    store.config = { ...store.config, ...(await api('/configuracion')) }
+    form.value = defaults(store.config)
+    if (result.ok) {
+      backupMessage.value = 'Respaldo guardado en ' + result.ruta
+      store.notify('Copia de respaldo creada correctamente.')
+    } else {
+      backupMessage.value = 'No se pudo crear el respaldo: ' + result.error
+      store.notify('No se pudo crear el respaldo.', 'error')
+    }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    testing.value = false
   }
 }
 </script>
@@ -146,6 +225,64 @@ async function save() {
           </div>
         </div>
         <p class="logo-note">Se muestra en la barra lateral y en la pantalla de acceso.</p>
+      </section>
+      <section class="panel span-all">
+        <h2><DatabaseBackup :size="19" /> Respaldo automático</h2>
+        <div class="backup-row">
+          <div>
+            <b>Respaldar al cerrar cada turno</b>
+            <small>Copia consistente de la base de datos al finalizar la caja.</small>
+          </div>
+          <button
+            type="button"
+            class="switch"
+            :class="{ on: !!form.respaldo_auto_cierre }"
+            role="switch"
+            :aria-checked="!!form.respaldo_auto_cierre"
+            aria-label="Respaldo automático al cerrar turno"
+            @click="form.respaldo_auto_cierre = form.respaldo_auto_cierre ? 0 : 1"
+          >
+            <span></span>
+          </button>
+        </div>
+        <label class="backup-path">
+          Carpeta de respaldos
+          <span class="backup-input">
+            <input
+              v-model="form.ruta_respaldo"
+              maxlength="500"
+              autocomplete="off"
+              placeholder="Predeterminada: Documentos/Respaldos_GelatoPOS"
+            />
+            <button
+              type="button"
+              class="btn secondary small"
+              :disabled="picking"
+              @click="selectFolder"
+            >
+              <FolderOpen :size="15" /> {{ picking ? 'Abriendo…' : 'Elegir carpeta...' }}
+            </button>
+          </span>
+          <small>
+            Puedes usar una carpeta local, una memoria USB o una carpeta sincronizada con Google
+            Drive / OneDrive. Si la dejas vacía se usa Documentos/Respaldos_GelatoPOS.
+          </small>
+        </label>
+        <div class="backup-status">
+          <div>
+            <small>Último respaldo: {{ lastBackupDate }}</small>
+            <small>{{ backupStatus }}</small>
+          </div>
+          <button
+            type="button"
+            class="btn secondary small"
+            :disabled="testing"
+            @click="testBackup"
+          >
+            <RefreshCw :size="15" /> {{ testing ? 'Comprobando…' : 'Probar respaldo ahora' }}
+          </button>
+        </div>
+        <p v-if="backupMessage" class="backup-message">{{ backupMessage }}</p>
       </section>
       <p v-if="error" class="form-error">{{ error }}</p>
       <div class="settings-actions">
@@ -225,9 +362,74 @@ async function save() {
   font-size: 13px;
   color: var(--muted);
 }
+.backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.backup-row small {
+  display: block;
+  margin-top: 3px;
+}
+.backup-row .switch {
+  flex-shrink: 0;
+}
+.backup-path {
+  display: grid;
+  gap: 7px;
+  margin-top: 18px;
+  font-size: 14px;
+}
+.backup-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.backup-input input {
+  flex: 1;
+  min-width: 0;
+}
+.backup-input .btn {
+  flex-shrink: 0;
+  margin: 0;
+}
+.backup-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding-top: 14px;
+}
+.backup-status small {
+  display: block;
+}
+.backup-status .btn {
+  flex-shrink: 0;
+  margin: 0;
+}
+.backup-message {
+  margin-top: 12px;
+  border-radius: 9px;
+  background: #f1f8f3;
+  color: #1b6b4d;
+  padding: 9px 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 900px) {
   .settings-grid {
     grid-template-columns: 1fr;
+  }
+  .backup-status {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .backup-input {
+    align-items: stretch;
+    flex-direction: column;
   }
 }
 </style>

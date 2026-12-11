@@ -10,6 +10,7 @@ import {
   Search,
   ShoppingBag,
   Trash2,
+  TriangleAlert,
   Wallet,
 } from 'lucide-vue-next'
 import Modal from '../components/Modal.vue'
@@ -18,6 +19,7 @@ import Checkout from '../components/Checkout.vue'
 import { api, usePos } from '../store.js'
 import { categories, cop, promotionSavings, searchKey } from '../format.js'
 const store = usePos()
+const emit = defineEmits(['navigate'])
 const query = ref('')
 const category = ref('TODOS')
 const modal = ref('')
@@ -25,6 +27,7 @@ const product = ref(null)
 const flavors = ref([])
 const extras = ref([])
 const receipt = ref(null)
+const stockAlerts = ref([])
 const discountAmount = ref(0)
 const discountPin = ref('')
 const discountBusy = ref(false)
@@ -42,6 +45,40 @@ const products = computed(() =>
 const toppings = computed(() =>
   store.products.filter((p) => p.categoria === 'ADICIONES' && p.disponible),
 )
+function forecastLabel(item) {
+  if (item.stock_actual <= 0) return 'Agotado'
+  if (item.dias_restantes === 0) return 'Hoy se agota'
+  if (item.dias_restantes === null) return 'Sin historial'
+  return `~${item.dias_restantes} ${item.dias_restantes === 1 ? 'día' : 'días'}`
+}
+const alertSummary = computed(() => {
+  const shown = stockAlerts.value
+    .slice(0, 4)
+    .map((item) => `${item.nombre} (${forecastLabel(item)})`)
+    .join(', ')
+  const rest = stockAlerts.value.length - 4
+  return rest > 0 ? `${shown} y ${rest} más` : shown
+})
+async function loadAlerts() {
+  if (store.admin) {
+    try {
+      const { insumos } = await api('/inventario')
+      stockAlerts.value = insumos.filter(
+        (item) => item.activo && ['AGOTADO', 'CRITICO'].includes(item.nivel_alerta),
+      )
+    } catch {
+      stockAlerts.value = []
+    }
+    return
+  }
+  stockAlerts.value = store.flavors.filter(
+    (item) => item.activo && ['AGOTADO', 'CRITICO'].includes(item.nivel_alerta),
+  )
+}
+function openStockDetail() {
+  if (store.admin) emit('navigate', 'inventory')
+  else modal.value = 'sabores'
+}
 const savings = computed(() => promotionSavings(store.cart))
 const price = computed(
   () =>
@@ -51,6 +88,7 @@ async function load() {
   loading.value = true
   try {
     await store.refreshCatalog()
+    await loadAlerts()
     error.value = ''
   } catch (e) {
     error.value = e.message
@@ -130,6 +168,7 @@ function shortcut(e) {
 function paid(sale) {
   receipt.value = sale
   modal.value = 'recibo'
+  load()
 }
 async function toggle(f) {
   if (updating.value) return
@@ -137,6 +176,7 @@ async function toggle(f) {
   try {
     await api('/sabores/' + f.id, 'PATCH', { activo: !f.activo })
     await store.refreshCatalog()
+    await loadAlerts()
   } catch (e) {
     store.notify(e.message, 'error')
   } finally {
@@ -157,6 +197,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
           <h1>Punto de venta</h1>
           <p>Elige los productos para armar tu ticket.</p>
         </div>
+      </div>
+      <div v-if="stockAlerts.length" class="stock-alert" role="status">
+        <TriangleAlert :size="18" />
+        <div>
+          <b>Alerta de stock:</b>
+          <span>{{ alertSummary }}</span>
+        </div>
+        <button class="btn secondary small" type="button" @click="openStockDetail">
+          Ver detalle
+        </button>
       </div>
       <div class="section-heading">
         <h2>Catálogo</h2>
@@ -288,7 +338,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
         <div v-for="f in store.flavors" :key="f.id" class="pair list-item">
           <span class="inline"
             ><i class="swatch" :style="{ background: f.color_hex }"></i><b>{{ f.nombre }}</b>
-            <small>{{ f.stock_actual }} bolas</small></span
+            <small>{{ f.stock_actual }} bolas</small>
+            <span class="forecast-badge" :class="'level-' + f.nivel_alerta">
+              {{ forecastLabel(f) }}
+            </span></span
           >
           <button
             class="switch"

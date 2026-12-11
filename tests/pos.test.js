@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -380,6 +380,13 @@ test('La migración incremental conserva los datos existentes', async (t) => {
     const legacy = openDatabase(filename)
     legacy.exec('DROP TABLE configuracion')
     legacy.exec('DROP TABLE promociones')
+    legacy.exec('DROP TABLE gastos_operativos')
+    legacy.exec('DROP TABLE pedido_abonos')
+    legacy.exec('DROP TABLE pedidos_encargos')
+    legacy.exec('ALTER TABLE movimientos_caja DROP COLUMN categoria')
+    legacy.exec('ALTER TABLE insumos DROP COLUMN fecha_vencimiento')
+    legacy.exec('ALTER TABLE movimientos_inventario DROP COLUMN causa_merma')
+    legacy.exec('ALTER TABLE movimientos_inventario DROP COLUMN costo_total')
     legacy.prepare('UPDATE insumos SET stock_actual=? WHERE id=?').run(77, 1)
     legacy
       .prepare("INSERT INTO usuarios (nombre,rol,activo,pin_hash) VALUES ('Prueba','CAJERO',1,'x')")
@@ -389,7 +396,46 @@ test('La migración incremental conserva los datos existentes', async (t) => {
 
     const migrated = openDatabase(filename)
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 3)
+      assert.equal(migrated.pragma('user_version', { simple: true }), 7)
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pedidos_encargos'")
+          .get(),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pedido_abonos'")
+          .get(),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM pragma_table_info('movimientos_caja')")
+          .all()
+          .some((column) => column.name === 'categoria'),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM pragma_table_info('insumos')")
+          .all()
+          .some((column) => column.name === 'fecha_vencimiento'),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM pragma_table_info('movimientos_inventario')")
+          .all()
+          .some((column) => column.name === 'causa_merma'),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM pragma_table_info('movimientos_inventario')")
+          .all()
+          .some((column) => column.name === 'costo_total'),
+      )
+      assert.ok(
+        migrated
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gastos_operativos'")
+          .get(),
+      )
       assert.equal(
         migrated.prepare('SELECT stock_actual FROM insumos WHERE id=?').get(1).stock_actual,
         77,
@@ -424,10 +470,593 @@ test('La migración incremental conserva los datos existentes', async (t) => {
       assert.equal(row.nit, '')
       assert.equal(row.mensaje_recibo, '¡Gracias por endulzar tu día!')
       assert.equal(row.logo_base64, null)
+      assert.equal(row.ruta_respaldo, '')
+      assert.equal(row.respaldo_auto_cierre, 1)
+      assert.equal(row.ultimo_respaldo_fecha, null)
+      assert.equal(row.ultimo_respaldo_estado, null)
     } finally {
       migrated.close()
     }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('Respaldo automático al cerrar, rotación máxima y ruta inválida', async (t) => {
+  const { admin, cashier, db, dir } = await setup(t)
+  const folder = join(dir, 'respaldos')
+  await mkdir(folder, { recursive: true })
+  for (let day = 1; day <= 31; day++)
+    await writeFile(
+      join(folder, `heladeria-2020-01-${String(day).padStart(2, '0')}-0000.db`),
+      'antiguo',
+    )
+  const config = await admin('/configuracion')
+  const saved = await admin('/configuracion', 'PUT', {
+    ...config,
+    ruta_respaldo: folder,
+    respaldo_auto_cierre: 1,
+  })
+  assert.equal(saved.ruta_respaldo, folder)
+  assert.equal(saved.respaldo_auto_cierre, 1)
+
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const close = await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 0 })
+  assert.equal(close.estado, 'CERRADO')
+  assert.equal(close.respaldo.ok, true)
+  assert.ok(close.respaldo.ruta.startsWith(folder))
+
+  const files = (await readdir(folder))
+    .filter((name) => /^heladeria-.*\.db$/.test(name))
+    .sort()
+  assert.equal(files.length, 30)
+  assert.ok(!files.includes('heladeria-2020-01-01-0000.db'))
+  assert.ok(files.some((name) => close.respaldo.ruta.endsWith(name)))
+  const copy = new Database(close.respaldo.ruta, { readonly: true })
+  assert.equal(copy.pragma('integrity_check', { simple: true }), 'ok')
+  assert.equal(copy.prepare('SELECT count(*) AS n FROM turnos_caja').get().n, 1)
+  copy.close()
+
+  const stored = db
+    .prepare(
+      'SELECT ultimo_respaldo_estado AS estado, ultimo_respaldo_fecha AS fecha FROM configuracion WHERE id=1',
+    )
+    .get()
+  assert.equal(stored.estado, 'OK')
+  assert.ok(stored.fecha)
+
+  const blocker = join(dir, 'archivo')
+  await writeFile(blocker, 'no es una carpeta')
+  await admin('/configuracion', 'PUT', {
+    ...config,
+    ruta_respaldo: join(blocker, 'respaldos'),
+    respaldo_auto_cierre: 1,
+  })
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const failed = await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 0 })
+  assert.equal(failed.estado, 'CERRADO')
+  assert.equal(failed.respaldo.ok, false)
+  assert.ok(failed.respaldo.error)
+  assert.equal(await cashier('/turno'), null)
+  assert.notEqual(
+    db.prepare('SELECT ultimo_respaldo_estado AS estado FROM configuracion WHERE id=1').get()
+      .estado,
+    'OK',
+  )
+})
+
+test('Pronóstico de consumo y alertas de stock por sabor e insumo', async (t) => {
+  const { admin, cashier } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  for (let index = 0; index < 10; index++)
+    await cashier(
+      '/ventas',
+      'POST',
+      {
+        solicitud_id: 'pronostico-' + index,
+        items: [{ producto_id: 1, cantidad: 1, sabores: [14] }],
+        pagos: [{ metodo: 'EFECTIVO', monto: 5500 }],
+      },
+      201,
+    )
+
+  const inventory = await admin('/inventario')
+  const flavor = inventory.insumos.find((item) => item.id === 14)
+  assert.equal(flavor.stock_actual, 28)
+  assert.equal(flavor.consumo_diario, 10)
+  assert.equal(flavor.dias_restantes, 2)
+  assert.equal(flavor.nivel_alerta, 'CRITICO')
+
+  const idle = inventory.insumos.find((item) => item.id === 5)
+  assert.equal(idle.consumo_diario, 0)
+  assert.equal(idle.dias_restantes, null)
+  assert.equal(idle.nivel_alerta, 'OPTIMO')
+
+  const catalog = await cashier('/catalogo')
+  const soldFlavor = catalog.sabores.find((item) => item.id === 14)
+  assert.equal(soldFlavor.consumo_diario, 10)
+  assert.equal(soldFlavor.dias_restantes, 2)
+  assert.equal(soldFlavor.nivel_alerta, 'CRITICO')
+  assert.equal(catalog.sabores.find((item) => item.id === 19).dias_restantes, null)
+})
+
+test('Comparación de períodos, ventas por hora y rentabilidad por producto', async (t) => {
+  const { admin, cashier, db } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const today = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10)
+  const current = await cashier(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'reporte-actual',
+      items: [{ producto_id: 1, cantidad: 2, sabores: [14] }],
+      pagos: [{ metodo: 'EFECTIVO', monto: 11000 }],
+    },
+    201,
+  )
+  const previous = await cashier(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'reporte-anterior',
+      items: [{ producto_id: 1, cantidad: 1, sabores: [14] }],
+      pagos: [{ metodo: 'EFECTIVO', monto: 5500 }],
+    },
+    201,
+  )
+  const previousStamp = new Date(Date.parse(today + 'T05:00:00Z') - 12 * 3600000).toISOString()
+  db.prepare('UPDATE ventas SET fecha_hora=? WHERE id=?').run(previousStamp, previous.id)
+
+  const report = await admin('/reportes')
+  const { comparacion } = report.resumen
+  assert.equal(report.resumen.ventas, 11000)
+  assert.equal(report.resumen.ganancia_neta, 11000 - 2 * (390 + 40 + 1240))
+  assert.equal(comparacion.ventas_anterior, 5500)
+  assert.equal(comparacion.ventas_pct, 100)
+  assert.equal(comparacion.gastos_anterior, 0)
+  assert.equal(comparacion.gastos_pct, null)
+  assert.equal(comparacion.ganancia_neta_anterior, 5500 - (390 + 40 + 1240))
+  assert.equal(comparacion.ganancia_pct, 100)
+
+  const stamp = db.prepare('SELECT fecha_hora FROM ventas WHERE id=?').get(current.id).fecha_hora
+  const colombianHour = new Date(Date.parse(stamp) - 5 * 3600000).getUTCHours()
+  const hourRow = report.ventas_por_hora.find((row) => row.hora === colombianHour)
+  assert.equal(hourRow.cantidad, 1)
+  assert.equal(hourRow.total, 11000)
+  assert.match(hourRow.etiqueta, /^(\d{1,2}:\d{2} [ap]\. m\.)$/)
+
+  const [profit] = report.rentabilidad_productos
+  assert.equal(profit.producto_id, 1)
+  assert.equal(profit.nombre, 'Cono sencillo')
+  assert.equal(profit.unidades_vendidas, 2)
+  assert.equal(profit.ingresos, 11000)
+  assert.equal(profit.costo_insumos, 2 * (390 + 40 + 1240))
+  assert.equal(profit.ganancia, 11000 - 2 * (390 + 40 + 1240))
+  assert.equal(profit.margen_pct, 69.6)
+
+  const csv = await admin('/reportes/csv')
+  assert.match(String(csv), /Rentabilidad por producto/)
+})
+
+test('Categorías de gastos, gastos operativos y estado de resultados real', async (t) => {
+  const { admin, cashier } = await setup(t)
+  await cashier('/turno', 'POST', { base_inicial: 50000 }, 201)
+  await cashier('/ventas', 'POST', mixedSale(), 201)
+
+  await cashier(
+    '/turno/movimientos',
+    'POST',
+    { tipo: 'GASTO', categoria: 'INVALIDA', concepto: 'Prueba', monto: 500 },
+    400,
+  )
+  await cashier(
+    '/turno/movimientos',
+    'POST',
+    { tipo: 'GASTO', categoria: 'MANTENIMIENTO', concepto: 'Empaque congelador', monto: 2000 },
+    201,
+  )
+  const turnWithExpenses = await cashier(
+    '/turno/movimientos',
+    'POST',
+    { tipo: 'GASTO', concepto: 'Compra de hielo', monto: 500 },
+    201,
+  )
+  assert.equal(turnWithExpenses.total_efectivo_esperado, 51500)
+  assert.equal(turnWithExpenses.movimientos[0].categoria, 'INSUMOS_MENORES')
+  assert.equal(turnWithExpenses.movimientos[1].categoria, 'MANTENIMIENTO')
+
+  const today = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10)
+  await cashier('/gastos-operativos', 'GET', undefined, 403)
+  await cashier(
+    '/gastos-operativos',
+    'POST',
+    { categoria: 'ARRIENDO', concepto: 'Arriendo', monto: 1000, fecha_gasto: today },
+    403,
+  )
+
+  await admin(
+    '/gastos-operativos',
+    'POST',
+    {
+      categoria: 'ARRIENDO',
+      concepto: 'Arriendo mensual',
+      monto: 15000,
+      metodo_pago: 'TRANSFERENCIA',
+      fecha_gasto: '2026-02-30',
+    },
+    400,
+  )
+
+  const rent = await admin(
+    '/gastos-operativos',
+    'POST',
+    {
+      categoria: 'ARRIENDO',
+      concepto: 'Arriendo mensual',
+      monto: 15000,
+      metodo_pago: 'TRANSFERENCIA',
+      fecha_gasto: today,
+    },
+    201,
+  )
+  assert.equal(rent.categoria, 'ARRIENDO')
+
+  await admin(
+    '/gastos-operativos',
+    'POST',
+    {
+      categoria: 'NOMINA',
+      concepto: 'Pago turno auxiliar',
+      monto: 8000,
+      metodo_pago: 'NEQUI',
+      fecha_gasto: today,
+    },
+    201,
+  )
+  const mistake = await admin(
+    '/gastos-operativos',
+    'POST',
+    {
+      categoria: 'OTROS',
+      concepto: 'Error de digitación',
+      monto: 99999,
+      metodo_pago: 'EFECTIVO_PROPIO',
+      fecha_gasto: today,
+    },
+    201,
+  )
+  assert.equal((await admin('/gastos-operativos')).length, 3)
+  await admin('/gastos-operativos/' + mistake.id, 'DELETE')
+  assert.equal((await admin('/gastos-operativos')).length, 2)
+  await cashier('/gastos-operativos/' + rent.id, 'DELETE', undefined, 403)
+
+  const turnAfterOperating = await cashier('/turno')
+  assert.equal(turnAfterOperating.total_efectivo_esperado, 51500)
+
+  const report = await admin('/reportes')
+  const expectedCogs = 390 + 40 + 280 + 950 + 1100
+  const expectedGross = 10000 - expectedCogs
+  assert.equal(report.resumen.ventas, 10000)
+  assert.equal(report.resumen.costo_insumos, expectedCogs)
+  assert.equal(report.resumen.utilidad_bruta, expectedGross)
+  assert.equal(report.resumen.gastos_caja, 2500)
+  assert.equal(report.resumen.gastos_operativos, 23000)
+  assert.equal(report.resumen.gastos, 25500)
+  assert.equal(report.resumen.ganancia_neta, expectedGross - 25500)
+
+  assert.deepEqual(report.gastos_por_categoria, [
+    { categoria: 'ARRIENDO', nombre: 'Arriendo', total: 15000 },
+    { categoria: 'NOMINA', nombre: 'Nómina y pagos a empleados', total: 8000 },
+    { categoria: 'MANTENIMIENTO', nombre: 'Mantenimiento y equipos', total: 2000 },
+    { categoria: 'INSUMOS_MENORES', nombre: 'Insumos menores / Hielo / Aseo', total: 500 },
+  ])
+
+  const csv = String(await admin('/reportes/csv'))
+  assert.match(csv, /Estado de resultados/)
+  assert.match(csv, /Utilidad bruta/)
+  assert.match(csv, /Gastos de caja/)
+  assert.match(csv, /Gastos operativos/)
+  assert.match(csv, /Gastos por categoría/)
+  assert.match(csv, /Nómina y pagos a empleados/)
+})
+
+test('Control de fechas de vencimiento y reporte detallado de mermas', async (t) => {
+  const { admin } = await setup(t)
+  const localOffsetDay = (offset) =>
+    new Date(Date.now() + (offset * 24 - 5) * 3600000).toISOString().slice(0, 10)
+
+  const expiredSupply = await admin(
+    '/insumos',
+    'POST',
+    {
+      nombre: 'Crema chantilly',
+      tipo: 'MATERIA_PRIMA',
+      unidad_medida: 'GRAMOS',
+      stock_minimo: 100,
+      costo_unitario: 25,
+      fecha_vencimiento: localOffsetDay(-2),
+      activo: true,
+    },
+    201,
+  )
+  assert.equal(expiredSupply.fecha_vencimiento, localOffsetDay(-2))
+
+  const soonSupply = await admin(
+    '/insumos',
+    'POST',
+    {
+      nombre: 'Salsa de fresa',
+      tipo: 'MATERIA_PRIMA',
+      unidad_medida: 'GRAMOS',
+      stock_minimo: 50,
+      costo_unitario: 40,
+      fecha_vencimiento: localOffsetDay(5),
+      activo: true,
+    },
+    201,
+  )
+
+  await admin(
+    '/insumos',
+    'POST',
+    {
+      nombre: 'Fecha mala',
+      tipo: 'MATERIA_PRIMA',
+      unidad_medida: 'UNIDAD',
+      stock_minimo: 1,
+      costo_unitario: 100,
+      fecha_vencimiento: '2026-02-30',
+      activo: true,
+    },
+    400,
+  )
+
+  let inventory = await admin('/inventario')
+  const expiredRow = inventory.insumos.find((item) => item.id === expiredSupply.id)
+  const soonRow = inventory.insumos.find((item) => item.id === soonSupply.id)
+  assert.equal(expiredRow.dias_para_vencer, -2)
+  assert.equal(expiredRow.estado_vencimiento, 'VENCIDO')
+  assert.equal(soonRow.dias_para_vencer, 5)
+  assert.equal(soonRow.estado_vencimiento, 'PROXIMO_A_VENCER')
+
+  await admin('/insumos/' + soonSupply.id + '/movimientos', 'POST', {
+    tipo: 'COMPRA_PROVEEDOR',
+    cantidad: 200,
+    costo_unitario: 40,
+    fecha_vencimiento: localOffsetDay(15),
+    motivo: 'Nuevo lote',
+  })
+  inventory = await admin('/inventario')
+  const renewed = inventory.insumos.find((item) => item.id === soonSupply.id)
+  assert.equal(renewed.dias_para_vencer, 15)
+  assert.equal(renewed.estado_vencimiento, 'VIGENTE')
+
+  await admin('/insumos/' + expiredSupply.id + '/movimientos', 'POST', {
+    tipo: 'COMPRA_PROVEEDOR',
+    cantidad: 100,
+    motivo: 'Saldo inicial',
+  })
+  await admin('/insumos/11/movimientos', 'POST', {
+    tipo: 'MERMA_DERRETIDO',
+    cantidad: 3,
+    causa_merma: 'DERRETIDO',
+    motivo: 'Falla eléctrica',
+  })
+  await admin('/insumos/' + expiredSupply.id + '/movimientos', 'POST', {
+    tipo: 'MERMA_DERRETIDO',
+    cantidad: 40,
+    causa_merma: 'VENCIDO',
+    motivo: 'Lote vencido',
+  })
+  await admin(
+    '/insumos/11/movimientos',
+    'POST',
+    { tipo: 'MERMA_DERRETIDO', cantidad: 1, causa_merma: 'CAUSA_INVALIDA', motivo: 'Prueba' },
+    400,
+  )
+
+  const flavorCost = inventory.insumos.find((item) => item.id === 11).costo_unitario
+  const meltedCost = 3 * flavorCost
+  const expiredCost = 40 * 25
+  const report = await admin('/reportes')
+  assert.equal(report.reporte_mermas.total_eventos, 2)
+  assert.equal(report.reporte_mermas.total_costo, meltedCost + expiredCost)
+  assert.deepEqual(
+    report.reporte_mermas.por_causa.map((row) => ({
+      causa: row.causa,
+      cantidad_eventos: row.cantidad_eventos,
+      costo_total: row.costo_total,
+    })),
+    [
+      { causa: 'DERRETIDO', cantidad_eventos: 1, costo_total: meltedCost },
+      { causa: 'VENCIDO', cantidad_eventos: 1, costo_total: expiredCost },
+    ],
+  )
+  assert.equal(report.reporte_mermas.top_insumos[0].insumo_id, 11)
+  assert.equal(report.reporte_mermas.top_insumos[0].costo_total, meltedCost)
+  assert.equal(report.reporte_mermas.detalle.length, 2)
+  assert.equal(report.reporte_mermas.detalle[0].causa, 'VENCIDO')
+  assert.equal(report.reporte_mermas.detalle[0].costo_total, expiredCost)
+
+  const filteredByCashier = await admin('/reportes?empleado=2')
+  assert.equal(filteredByCashier.reporte_mermas.total_eventos, 0)
+  assert.equal(filteredByCashier.reporte_mermas.total_costo, 0)
+
+  const csv = String(await admin('/reportes/csv'))
+  assert.match(csv, /Control de mermas/)
+  assert.match(csv, /Helado derretido/)
+  assert.match(csv, /Producto vencido/)
+})
+
+test('Alertas de comportamiento y auditoría por empleado', async (t) => {
+  const { admin, cashier } = await setup(t)
+  await cashier('/auditoria-empleados', 'GET', undefined, 403)
+
+  await cashier('/turno', 'POST', { base_inicial: 20000 }, 201)
+  for (let i = 0; i < 3; i++) {
+    const voided = await cashier(
+      '/ventas',
+      'POST',
+      {
+        solicitud_id: 'anulada-' + i,
+        items: [{ producto_id: 1, cantidad: 1, sabores: [14] }],
+        pagos: [{ metodo: 'EFECTIVO', monto: 5500 }],
+      },
+      201,
+    )
+    await cashier('/ventas/' + voided.id + '/anulacion', 'POST', {
+      pin: '1234',
+      motivo: 'Error de digitación',
+    })
+  }
+  for (let i = 0; i < 4; i++) {
+    await cashier(
+      '/ventas',
+      'POST',
+      {
+        solicitud_id: 'descuento-' + i,
+        items: [{ producto_id: 1, cantidad: 1, sabores: [14] }],
+        descuento: 500,
+        pin_admin: '1234',
+        pagos: [{ metodo: 'EFECTIVO', monto: 5000 }],
+      },
+      201,
+    )
+  }
+  const close1 = await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 34000 })
+  assert.equal(close1.diferencia, -6000)
+
+  await cashier('/turno', 'POST', { base_inicial: 10000 }, 201)
+  const close2 = await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 4500 })
+  assert.equal(close2.diferencia, -5500)
+
+  const report = await admin('/reportes')
+  const cashAlert = report.alertas_comportamiento.find(
+    (a) => a.usuario_id === 2 && a.tipo === 'FALTANTES_CAJA',
+  )
+  const voidAlert = report.alertas_comportamiento.find(
+    (a) => a.usuario_id === 2 && a.tipo === 'ANULACIONES_RECURRENTES',
+  )
+  const discountAlert = report.alertas_comportamiento.find(
+    (a) => a.usuario_id === 2 && a.tipo === 'DESCUENTOS_FRECUENTES',
+  )
+  assert.equal(cashAlert.severidad, 'ALTA')
+  assert.equal(cashAlert.valor_impacto, 11500)
+  assert.equal(voidAlert.severidad, 'ALTA')
+  assert.equal(voidAlert.valor_impacto, 16500)
+  assert.equal(discountAlert.severidad, 'MEDIA')
+  assert.equal(discountAlert.valor_impacto, 2000)
+
+  const cashierAudit = report.resumen_empleados.find((row) => row.usuario_id === 2)
+  assert.equal(cashierAudit.ventas_completadas, 4)
+  assert.equal(cashierAudit.anulaciones_cantidad, 3)
+  assert.equal(cashierAudit.anulaciones_monto, 16500)
+  assert.equal(cashierAudit.descuentos_cantidad, 4)
+  assert.equal(cashierAudit.descuentos_monto, 2000)
+  assert.equal(cashierAudit.cierres_con_diferencia, 2)
+  assert.equal(cashierAudit.cierres_con_faltante, 2)
+  assert.equal(cashierAudit.peor_faltante, -6000)
+  assert.equal(cashierAudit.diferencia_acumulada, -11500)
+  assert.equal(cashierAudit.alertas_count, 3)
+  assert.equal(cashierAudit.estado, 'Alerta')
+
+  const adminAudit = report.resumen_empleados.find((row) => row.usuario_id === 1)
+  assert.equal(adminAudit.estado, 'Normal')
+  assert.equal(adminAudit.alertas_count, 0)
+
+  const standalone = await admin('/auditoria-empleados?empleado=2')
+  assert.equal(standalone.resumen_empleados.length, 1)
+  assert.equal(standalone.alertas_comportamiento.length, 3)
+})
+
+test('Pedidos y encargos con anticipo en un turno y cobro de saldo en otro', async (t) => {
+  const { admin, cashier } = await setup(t)
+  const today = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10)
+  const orderPayload = {
+    cliente_nombre: 'Sofía Martínez',
+    cliente_telefono: '3001112233',
+    descripcion_pedido: 'Torta helada 20 porciones fresa y chocolate',
+    fecha_entrega: today,
+    hora_entrega: '16:00',
+    total_pedido: 60000,
+    anticipo: 20000,
+    metodo_pago: 'EFECTIVO',
+  }
+
+  await cashier('/pedidos', 'POST', orderPayload, 409)
+  const turn1 = await cashier('/turno', 'POST', { base_inicial: 30000 }, 201)
+  const order = await cashier('/pedidos', 'POST', orderPayload, 201)
+  assert.equal(order.turno_creacion_id, turn1.id)
+  assert.equal(order.total_abonado, 20000)
+  assert.equal(order.saldo_pendiente, 40000)
+  assert.equal(order.estado, 'PENDIENTE')
+  assert.equal(order.abonos.length, 1)
+  assert.equal(order.abonos[0].tipo_pago, 'ANTICIPO')
+  assert.equal(order.abonos[0].turno_id, turn1.id)
+
+  const turn1AfterAdvance = await cashier('/turno')
+  assert.equal(turn1AfterAdvance.abonos_pedidos, 20000)
+  assert.equal(turn1AfterAdvance.abonos_pedidos_efectivo, 20000)
+  assert.equal(turn1AfterAdvance.total_efectivo_esperado, 50000)
+
+  const ready = await cashier('/pedidos/' + order.id + '/estado', 'PATCH', { estado: 'LISTO' })
+  assert.equal(ready.estado, 'LISTO')
+
+  let activeList = await cashier('/pedidos?estado=ACTIVOS')
+  assert.equal(activeList.entregas_hoy, 1)
+  assert.equal(activeList.saldo_total_pendiente, 40000)
+
+  const closed1 = await cashier('/turno/cierre', 'POST', { efectivo_real_contado: 50000 })
+  assert.equal(closed1.diferencia, 0)
+
+  const turn2 = await cashier('/turno', 'POST', { base_inicial: 10000 }, 201)
+  assert.equal(turn2.abonos_pedidos, 0)
+  assert.equal(turn2.total_efectivo_esperado, 10000)
+
+  const delivered = await cashier('/pedidos/' + order.id + '/abonar', 'POST', {
+    monto: 40000,
+    metodo_pago: 'NEQUI',
+    marcar_entregado: true,
+  })
+  assert.equal(delivered.total_abonado, 60000)
+  assert.equal(delivered.saldo_pendiente, 0)
+  assert.equal(delivered.estado, 'ENTREGADO')
+  assert.equal(delivered.abonos.length, 2)
+  assert.equal(delivered.abonos[1].tipo_pago, 'SALDO_ENTREGA')
+  assert.equal(delivered.abonos[1].turno_id, turn2.id)
+  assert.equal(delivered.abonos[1].metodo_pago, 'NEQUI')
+
+  const turn2AfterDelivery = await cashier('/turno')
+  assert.equal(turn2AfterDelivery.abonos_pedidos, 40000)
+  assert.equal(turn2AfterDelivery.total_nequi_esperado, 40000)
+  assert.equal(turn2AfterDelivery.total_efectivo_esperado, 10000)
+
+  activeList = await cashier('/pedidos?estado=ACTIVOS')
+  assert.equal(activeList.entregas_hoy, 0)
+  assert.equal(activeList.saldo_total_pendiente, 0)
+
+  const report = await admin('/reportes')
+  assert.equal(report.resumen.ventas, 60000)
+  assert.equal(report.resumen.abonos_pedidos, 60000)
+  assert.equal(report.pagos.EFECTIVO, 20000)
+  assert.equal(report.pagos.NEQUI, 40000)
+
+  const otherOrder = await cashier(
+    '/pedidos',
+    'POST',
+    { ...orderPayload, cliente_nombre: 'Carlos Ruiz', anticipo: 10000 },
+    201,
+  )
+  await cashier('/pedidos/' + otherOrder.id + '/estado', 'PATCH', { estado: 'CANCELADO' }, 400)
+  await cashier(
+    '/pedidos/' + otherOrder.id + '/estado',
+    'PATCH',
+    { estado: 'CANCELADO', pin_admin: '0000' },
+    401,
+  )
+  const cancelled = await cashier('/pedidos/' + otherOrder.id + '/estado', 'PATCH', {
+    estado: 'CANCELADO',
+    pin_admin: '1234',
+  })
+  assert.equal(cancelled.estado, 'CANCELADO')
 })

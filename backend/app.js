@@ -8,6 +8,7 @@ import { registerPromotions } from './promotions.js'
 import { registerInventory } from './inventory.js'
 import { registerCash } from './cash.js'
 import { registerSales } from './sales.js'
+import { registerOrders } from './orders.js'
 import { registerReports } from './reports.js'
 import { check } from './validation.js'
 
@@ -45,6 +46,7 @@ export function createApp(db) {
   const promotions = registerPromotions(api, db, auth.requireAdmin)
   const cash = registerCash(api, db)
   registerSales(api, db, inventory, cash, auth, promotions)
+  registerOrders(api, db, cash)
   registerReports(api, db, auth.requireAdmin)
   api.use((req, res) => res.status(404).json({ error: 'Ruta no encontrada.' }))
   app.use('/api', api)

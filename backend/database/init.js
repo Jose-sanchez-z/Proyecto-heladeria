@@ -135,6 +135,63 @@ const migrations = [
   );
   CREATE INDEX promociones_producto ON promociones(producto_id);
   `,
+  `
+  ALTER TABLE configuracion ADD COLUMN ruta_respaldo TEXT DEFAULT '';
+  ALTER TABLE configuracion ADD COLUMN respaldo_auto_cierre INTEGER NOT NULL DEFAULT 1 CHECK(respaldo_auto_cierre IN (0, 1));
+  ALTER TABLE configuracion ADD COLUMN ultimo_respaldo_fecha TEXT DEFAULT NULL;
+  ALTER TABLE configuracion ADD COLUMN ultimo_respaldo_estado TEXT DEFAULT NULL;
+  `,
+  `
+  ALTER TABLE movimientos_caja ADD COLUMN categoria TEXT NOT NULL DEFAULT 'INSUMOS_MENORES';
+  CREATE TABLE gastos_operativos (
+    id INTEGER PRIMARY KEY,
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    categoria TEXT NOT NULL CHECK(categoria IN ('ARRIENDO','SERVICIOS','NOMINA','INSUMOS_MENORES','MANTENIMIENTO','MARKETING','OTROS')),
+    concepto TEXT NOT NULL,
+    monto REAL NOT NULL CHECK(monto > 0),
+    metodo_pago TEXT NOT NULL DEFAULT 'TRANSFERENCIA' CHECK(metodo_pago IN ('EFECTIVO_PROPIO','NEQUI','DAVIPLATA','TRANSFERENCIA','TARJETA')),
+    fecha_gasto TEXT NOT NULL,
+    fecha_registro TEXT NOT NULL
+  );
+  CREATE INDEX gastos_operativos_fecha ON gastos_operativos(fecha_gasto);
+  `,
+  `
+  ALTER TABLE insumos ADD COLUMN fecha_vencimiento TEXT DEFAULT NULL;
+  ALTER TABLE movimientos_inventario ADD COLUMN causa_merma TEXT DEFAULT NULL;
+  ALTER TABLE movimientos_inventario ADD COLUMN costo_total REAL NOT NULL DEFAULT 0;
+  `,
+  `
+  CREATE TABLE pedidos_encargos (
+    id INTEGER PRIMARY KEY,
+    turno_creacion_id INTEGER NOT NULL REFERENCES turnos_caja(id),
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    cliente_nombre TEXT NOT NULL,
+    cliente_telefono TEXT NOT NULL DEFAULT '',
+    descripcion_pedido TEXT NOT NULL,
+    fecha_entrega TEXT NOT NULL,
+    hora_entrega TEXT NOT NULL DEFAULT '15:00',
+    total_pedido REAL NOT NULL CHECK(total_pedido > 0),
+    total_abonado REAL NOT NULL DEFAULT 0 CHECK(total_abonado >= 0),
+    saldo_pendiente REAL NOT NULL CHECK(saldo_pendiente >= 0),
+    estado TEXT NOT NULL DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE','LISTO','ENTREGADO','CANCELADO')),
+    notas TEXT DEFAULT '',
+    fecha_creacion TEXT NOT NULL,
+    fecha_entrega_real TEXT DEFAULT NULL
+  );
+  CREATE INDEX pedidos_fecha ON pedidos_encargos(fecha_entrega);
+  CREATE TABLE pedido_abonos (
+    id INTEGER PRIMARY KEY,
+    pedido_id INTEGER NOT NULL REFERENCES pedidos_encargos(id),
+    turno_id INTEGER NOT NULL REFERENCES turnos_caja(id),
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    monto REAL NOT NULL CHECK(monto > 0),
+    metodo_pago TEXT NOT NULL CHECK(metodo_pago IN ('EFECTIVO','NEQUI','DAVIPLATA','TRANSFERENCIA')),
+    tipo_pago TEXT NOT NULL CHECK(tipo_pago IN ('ANTICIPO','ABONO','SALDO_ENTREGA')),
+    fecha_hora TEXT NOT NULL
+  );
+  CREATE INDEX abonos_pedido ON pedido_abonos(pedido_id);
+  CREATE INDEX abonos_turno ON pedido_abonos(turno_id);
+  `,
 ]
 
 export function openDatabase(filename = process.env.GELATO_DB || resolve('data/heladeria.db')) {

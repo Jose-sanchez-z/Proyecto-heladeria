@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain } = require('electron')
 const { join } = require('node:path')
 const { once } = require('node:events')
 
@@ -14,7 +14,12 @@ async function openWindow() {
     minHeight: 580,
     backgroundColor: '#f8fafc',
     autoHideMenuBar: true,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: join(__dirname, 'preload.cjs'),
+    },
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event, url) => {
@@ -35,6 +40,13 @@ else {
   app
     .whenReady()
     .then(async () => {
+      ipcMain.handle('dialog:selectBackupFolder', async () => {
+        const result = await dialog.showOpenDialog({
+          title: 'Elegir carpeta para los respaldos',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+        return result.canceled ? null : (result.filePaths[0] ?? null)
+      })
       const [{ createApp }, { openDatabase }] = await Promise.all([
         import('../backend/app.js'),
         import('../backend/database/init.js'),

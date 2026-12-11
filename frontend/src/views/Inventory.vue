@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   ArrowDownToLine,
+  CalendarClock,
   ClipboardList,
   Copy,
   Pencil,
@@ -9,6 +10,7 @@ import {
   Search,
   ShoppingCart,
   Trash2,
+  TriangleAlert,
 } from 'lucide-vue-next'
 import Modal from '../components/Modal.vue'
 import { api, usePos } from '../store.js'
@@ -23,6 +25,7 @@ import {
   searchKey,
   supplyTypes,
   units,
+  wasteCauses,
   weekdays,
 } from '../format.js'
 const store = usePos()
@@ -37,6 +40,8 @@ const hasMore = ref(false),
   form = ref({})
 const tab = ref('stock'),
   query = ref(''),
+  onlyAlerts = ref(false),
+  onlyExpiring = ref(false),
   target = ref(null)
 const listed = computed(() => {
   const term = searchKey(query.value)
@@ -44,10 +49,33 @@ const listed = computed(() => {
     return promotions.value.filter((p) =>
       searchKey(p.nombre + ' ' + p.producto_nombre).includes(term),
     )
-  return (tab.value === 'stock' ? supplies.value : products.value).filter((i) =>
+  let rows = (tab.value === 'stock' ? supplies.value : products.value).filter((i) =>
     searchKey(i.nombre).includes(term),
   )
+  if (tab.value === 'stock') {
+    if (onlyAlerts.value)
+      rows = rows.filter((item) =>
+        ['AGOTADO', 'CRITICO', 'PREVENTIVO'].includes(item.nivel_alerta),
+      )
+    if (onlyExpiring.value)
+      rows = rows.filter((item) =>
+        ['VENCIDO', 'PROXIMO_A_VENCER'].includes(item.estado_vencimiento),
+      )
+  }
+  return rows
 })
+const estimatedWasteCost = computed(() => {
+  if (modal.value !== 'merma' || !target.value) return 0
+  const qty = Number(form.value.cantidad)
+  if (!Number.isFinite(qty) || qty <= 0) return 0
+  return Math.round(qty * Number(target.value.costo_unitario) * 1000) / 1000
+})
+function coverageLabel(item) {
+  if (item.stock_actual <= 0) return 'Agotado'
+  if (item.dias_restantes === null) return 'Sin ventas aún'
+  if (item.dias_restantes === 0) return 'Menos de 1 día'
+  return `~${item.dias_restantes} ${item.dias_restantes === 1 ? 'día restante' : 'días restantes'}`
+}
 const shopping = computed(() =>
   supplies.value
     .filter((supply) => supply.activo && supply.stock_actual <= supply.stock_minimo)
@@ -153,7 +181,7 @@ function edit(kind, item) {
   error.value = ''
   if (kind === 'insumo') {
     form.value = item
-      ? { ...item, activo: !!item.activo }
+      ? { ...item, activo: !!item.activo, fecha_vencimiento: item.fecha_vencimiento || '' }
       : {
           nombre: '',
           tipo: 'MATERIA_PRIMA',
@@ -161,6 +189,7 @@ function edit(kind, item) {
           stock_minimo: 0,
           costo_unitario: 0,
           color_hex: '#ecc2d0',
+          fecha_vencimiento: '',
           activo: true,
         }
   } else if (kind === 'producto') {
@@ -212,6 +241,8 @@ function edit(kind, item) {
       cantidad: '',
       costo_unitario: item.costo_unitario,
       cubetas: false,
+      fecha_vencimiento: item.fecha_vencimiento || '',
+      causa_merma: 'DERRETIDO',
       motivo: '',
     }
   }
@@ -232,13 +263,26 @@ async function save() {
         hora_inicio: rest.hora_inicio || null,
         hora_fin: rest.hora_fin || null,
       })
-    } else if (modal.value === 'insumo' || modal.value === 'producto') {
-      await api(
-        '/' + (modal.value === 'insumo' ? 'insumos' : 'productos') + (id ? '/' + id : ''),
-        id ? 'PUT' : 'POST',
-        data,
-      )
-    } else await api('/insumos/' + id + '/movimientos', 'POST', data)
+    } else if (modal.value === 'insumo') {
+      await api('/insumos' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', {
+        ...data,
+        fecha_vencimiento: data.fecha_vencimiento || null,
+      })
+    } else if (modal.value === 'producto') {
+      await api('/productos' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', data)
+    } else if (modal.value === 'surtido') {
+      await api('/insumos/' + id + '/movimientos', 'POST', {
+        ...data,
+        fecha_vencimiento: data.fecha_vencimiento || null,
+      })
+    } else {
+      await api('/insumos/' + id + '/movimientos', 'POST', {
+        tipo: data.tipo,
+        cantidad: data.cantidad,
+        causa_merma: data.causa_merma,
+        motivo: data.motivo,
+      })
+    }
     modal.value = ''
     store.notify('Cambios guardados.')
     await load()
@@ -369,6 +413,26 @@ onMounted(load)
           >
             <ShoppingCart :size="17" /> Lista de compras
           </button>
+          <button
+            v-if="tab === 'stock'"
+            class="btn small"
+            :class="onlyAlerts ? 'danger' : 'secondary'"
+            type="button"
+            :aria-pressed="onlyAlerts"
+            @click="onlyAlerts = !onlyAlerts"
+          >
+            <TriangleAlert :size="16" /> Solo alertas
+          </button>
+          <button
+            v-if="tab === 'stock'"
+            class="btn small"
+            :class="onlyExpiring ? 'warning' : 'secondary'"
+            type="button"
+            :aria-pressed="onlyExpiring"
+            @click="onlyExpiring = !onlyExpiring"
+          >
+            <CalendarClock :size="16" /> Próximos a vencer
+          </button>
           <div class="search-box table-search">
             <Search :size="17" /><input
               v-model="query"
@@ -385,6 +449,7 @@ onMounted(load)
             <tr>
               <th>Insumo</th>
               <th>Existencias</th>
+              <th>Cobertura estimada</th>
               <th>Costo unitario</th>
               <th>Acciones</th>
             </tr>
@@ -401,6 +466,23 @@ onMounted(load)
                   <div>
                     <b>{{ s.nombre }}</b
                     ><small>{{ supplyTypes[s.tipo] }}{{ s.activo ? '' : ' · Inactivo' }}</small>
+                    <span v-if="s.estado_vencimiento === 'VENCIDO'" class="expiry-badge expired">
+                      Vencido{{
+                        s.dias_para_vencer === -1
+                          ? ' (ayer)'
+                          : ` (hace ${Math.abs(s.dias_para_vencer)} días)`
+                      }}
+                    </span>
+                    <span
+                      v-else-if="s.estado_vencimiento === 'PROXIMO_A_VENCER'"
+                      class="expiry-badge soon"
+                    >
+                      {{
+                        s.dias_para_vencer === 0
+                          ? 'Vence hoy'
+                          : `Vence en ${s.dias_para_vencer} ${s.dias_para_vencer === 1 ? 'día' : 'días'}`
+                      }}
+                    </span>
                   </div>
                 </div>
               </td>
@@ -421,6 +503,15 @@ onMounted(load)
                   ></i>
                 </div>
                 <small>Mín. {{ quantity(s.stock_minimo) }}</small>
+              </td>
+              <td>
+                <span class="forecast-badge" :class="'level-' + s.nivel_alerta">
+                  {{ coverageLabel(s) }}
+                </span>
+                <small v-if="s.consumo_diario > 0">
+                  Prom. {{ quantity(s.consumo_diario) }} {{ units[s.unidad_medida] }}/día
+                </small>
+                <small v-else>Sin ventas en 14 días</small>
               </td>
               <td>{{ cop(s.costo_unitario) }}</td>
               <td>
@@ -527,15 +618,33 @@ onMounted(load)
             <tr v-for="m in history" :key="m.id">
               <td>{{ dateTime(m.fecha_hora) }}</td>
               <td>{{ m.insumo }}</td>
-              <td>{{ movementNames[m.tipo] }}</td>
+              <td>
+                {{ movementNames[m.tipo] }}
+                <small v-if="m.tipo === 'MERMA_DERRETIDO' && m.causa_merma">
+                  {{ wasteCauses[m.causa_merma] ?? m.causa_merma }}
+                </small>
+              </td>
               <td>{{ m.cantidad > 0 ? '+' : '' }}{{ quantity(m.cantidad) }}</td>
-              <td>{{ m.motivo }}</td>
+              <td>
+                {{ m.motivo }}
+                <small v-if="m.tipo === 'MERMA_DERRETIDO' && m.costo_total > 0">
+                  Pérdida: {{ cop(m.costo_total) }}
+                </small>
+              </td>
               <td>{{ m.usuario }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p v-if="tab !== 'kardex' && !listed.length" class="empty">No hay resultados.</p>
+      <p v-if="tab !== 'kardex' && !listed.length" class="empty">
+        {{
+          tab === 'stock' && (onlyAlerts || onlyExpiring)
+            ? onlyExpiring
+              ? 'No hay insumos vencidos o próximos a vencer.'
+              : 'No hay insumos en alerta. ¡Todo en orden!'
+            : 'No hay resultados.'
+        }}
+      </p>
       <button v-if="tab === 'kardex' && hasMore" class="btn secondary" :disabled="busy" @click="more">
         <ArrowDownToLine :size="17" /> Cargar anteriores
       </button>
@@ -626,6 +735,9 @@ onMounted(load)
             /></label>
             <label v-if="form.tipo === 'SABOR_HELADO'"
               >Color del sabor<input v-model="form.color_hex" type="color"
+            /></label>
+            <label
+              >Fecha de vencimiento (opcional)<input v-model="form.fecha_vencimiento" type="date"
             /></label>
             <label class="check-row"><input v-model="form.activo" type="checkbox" />Insumo activo</label>
           </template>
@@ -774,6 +886,22 @@ onMounted(load)
                 min="0"
                 required
             /></label>
+            <label v-if="modal === 'surtido'"
+              >Fecha de vencimiento del lote (opcional)<input
+                v-model="form.fecha_vencimiento"
+                type="date"
+            /></label>
+            <label v-if="modal === 'merma'" class="span-all"
+              >Causa de la merma<select v-model="form.causa_merma">
+                <option v-for="(label, key) in wasteCauses" :key="key" :value="key">
+                  {{ label }}
+                </option>
+              </select></label
+            >
+            <div v-if="modal === 'merma'" class="waste-preview span-all">
+              <small>Costo estimado de esta pérdida</small>
+              <strong>{{ cop(estimatedWasteCost) }}</strong>
+            </div>
             <label class="span-all"
               >Motivo<textarea
                 v-model.trim="form.motivo"

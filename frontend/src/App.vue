@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   BarChart3,
+  CakeSlice,
   CheckCircle2,
   CircleAlert,
   ClipboardList,
@@ -19,6 +20,7 @@ import Access from './views/Access.vue'
 import Pos from './views/Pos.vue'
 import Inventory from './views/Inventory.vue'
 import Cash from './views/Cash.vue'
+import Orders from './views/Orders.vue'
 import Reports from './views/Reports.vue'
 import Employees from './views/Employees.vue'
 import SettingsView from './views/Settings.vue'
@@ -28,9 +30,12 @@ const store = usePos()
 const page = ref('pos')
 const starting = ref(true)
 const drawer = ref(false)
+const alertCount = ref(0)
+const ordersTodayCount = ref(0)
 const links = [
   { id: 'pos', name: 'Punto de venta', icon: IceCreamCone, component: Pos },
   { id: 'cash', name: 'Caja y turnos', icon: Wallet, component: Cash },
+  { id: 'orders', name: 'Pedidos / Encargos', icon: CakeSlice, component: Orders },
   { id: 'inventory', name: 'Inventario', icon: Package, component: Inventory, admin: true },
   { id: 'reports', name: 'Reportes', icon: BarChart3, component: Reports, admin: true },
   { id: 'employees', name: 'Empleados', icon: Users, component: Employees, admin: true },
@@ -57,6 +62,52 @@ function navigate(id) {
   page.value = id
   drawer.value = false
 }
+
+async function loadAlerts() {
+  if (!store.admin) {
+    alertCount.value = 0
+    return
+  }
+  try {
+    const { insumos } = await api('/inventario')
+    alertCount.value = insumos.filter((item) =>
+      ['AGOTADO', 'CRITICO'].includes(item.nivel_alerta),
+    ).length
+  } catch {
+    alertCount.value = 0
+  }
+}
+
+async function loadOrdersCount() {
+  if (!store.user || !store.turn) {
+    ordersTodayCount.value = 0
+    return
+  }
+  try {
+    const { entregas_hoy } = await api('/pedidos?estado=ACTIVOS')
+    ordersTodayCount.value = entregas_hoy ?? 0
+  } catch {
+    ordersTodayCount.value = 0
+  }
+}
+
+watch(
+  () => store.admin,
+  (admin) => {
+    if (admin) loadAlerts()
+    else alertCount.value = 0
+  },
+)
+watch(
+  () => store.turn?.id,
+  () => {
+    loadOrdersCount()
+  },
+)
+watch(page, () => {
+  if (store.admin) loadAlerts()
+  loadOrdersCount()
+})
 
 async function logout() {
   try {
@@ -117,6 +168,12 @@ onMounted(async () => {
           @click="navigate(link.id)"
         >
           <component :is="link.icon" :size="19" />{{ link.name }}
+          <span v-if="link.id === 'inventory' && alertCount" class="nav-badge">
+            {{ alertCount }}
+          </span>
+          <span v-if="link.id === 'orders' && ordersTodayCount" class="nav-badge">
+            {{ ordersTodayCount }}
+          </span>
         </button>
         <template v-if="store.admin">
           <div class="nav-label nav-label-spaced">Administración</div>
@@ -129,6 +186,9 @@ onMounted(async () => {
             @click="navigate(link.id)"
           >
             <component :is="link.icon" :size="19" />{{ link.name }}
+          <span v-if="link.id === 'inventory' && alertCount" class="nav-badge">
+            {{ alertCount }}
+          </span>
           </button>
         </template>
       </nav>
@@ -162,7 +222,12 @@ onMounted(async () => {
           ><span class="avatar top-avatar">{{ initials }}</span>
         </div>
       </header>
-      <component :is="currentPage.component" @closed="navigate('pos')" />
+      <component
+        :is="currentPage.component"
+        @closed="navigate('pos')"
+        @navigate="navigate"
+        @orders-changed="loadOrdersCount"
+      />
     </div>
   </div>
   <Transition>
