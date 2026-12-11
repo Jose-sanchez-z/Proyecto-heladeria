@@ -189,3 +189,245 @@ test('Respaldo consistente durante WAL, CSV y semilla idempotente', async (t) =>
   assert.equal(reopened.prepare('SELECT count(*) AS n FROM ventas').get().n, 1)
   reopened.close()
 })
+
+test('Configuración pública, protegida y con validación del logo', async (t) => {
+  const { admin, cashier, client } = await setup(t)
+  const anonymous = client()
+  const initial = await anonymous('/configuracion')
+  assert.equal(initial.id, 1)
+  assert.equal(initial.nombre_negocio, 'Gelato POS')
+  assert.equal(initial.eslogan, 'Punto de venta')
+  assert.equal(initial.mensaje_recibo, '¡Gracias por endulzar tu día!')
+  assert.equal(initial.logo_base64, null)
+
+  const logo = 'data:image/png;base64,' + Buffer.from('logo de prueba').toString('base64')
+  const data = {
+    nombre_negocio: 'Heladería La Prueba',
+    eslogan: 'Helado artesanal',
+    nit: '900.123.456-7',
+    telefono: '3001234567',
+    direccion: 'Calle 1 # 2-3',
+    mensaje_recibo: 'Vuelve pronto',
+    logo_base64: logo,
+  }
+  await anonymous('/configuracion', 'PUT', data, 401)
+  await cashier('/configuracion', 'PUT', data, 403)
+  const saved = await admin('/configuracion', 'PUT', data)
+  assert.equal(saved.nombre_negocio, data.nombre_negocio)
+  assert.equal(saved.nit, data.nit)
+  assert.equal(saved.logo_base64, logo)
+
+  const publicRow = await anonymous('/configuracion')
+  assert.equal(publicRow.direccion, data.direccion)
+  assert.equal(publicRow.mensaje_recibo, data.mensaje_recibo)
+
+  await admin('/configuracion', 'PUT', { ...data, nombre_negocio: 'x'.repeat(81) }, 400)
+  await admin(
+    '/configuracion',
+    'PUT',
+    { ...data, logo_base64: 'data:text/plain;base64,abc' },
+    400,
+  )
+  const cleared = await admin('/configuracion', 'PUT', { ...data, logo_base64: null })
+  assert.equal(cleared.logo_base64, null)
+})
+
+test('Combos, promociones automáticas y descuento manual autorizado', async (t) => {
+  const { admin, cashier } = await setup(t)
+  const combo = await admin(
+    '/productos',
+    'POST',
+    {
+      nombre: 'Combo pareja',
+      categoria: 'COMBOS',
+      precio_venta: 12000,
+      requiere_sabores: 0,
+      permite_toppings: false,
+      activo: true,
+      receta: [{ insumo_id: 1, cantidad_descuento: 2 }],
+    },
+    201,
+  )
+  assert.equal(combo.categoria, 'COMBOS')
+
+  const promotion = {
+    nombre: 'Dos por uno de prueba',
+    producto_id: combo.id,
+    tipo: 'DOS_POR_UNO',
+    valor: 0,
+    dias_semana: 'TODOS',
+    hora_inicio: null,
+    hora_fin: null,
+    activa: true,
+  }
+  await cashier('/promociones', 'POST', promotion, 403)
+  const bogo = await admin('/promociones', 'POST', promotion, 201)
+  const bogotaDay = new Date(Date.now() - 5 * 3600000).getUTCDay()
+  const otherDay = (bogotaDay + 1) % 7
+  const scheduled = await admin(
+    '/promociones',
+    'POST',
+    { ...promotion, nombre: 'Solo otro día', dias_semana: [otherDay] },
+    201,
+  )
+  const current = await cashier('/promociones?vigentes=1')
+  assert.ok(current.some((row) => row.id === bogo.id))
+  assert.ok(!current.some((row) => row.id === scheduled.id))
+  assert.equal((await admin('/promociones')).length, 2)
+
+  await cashier('/turno', 'POST', { base_inicial: 0 }, 201)
+  const twoForOne = await cashier(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'combo-2x1',
+      items: [{ producto_id: combo.id, cantidad: 2 }],
+      pagos: [{ metodo: 'EFECTIVO', monto: 12000 }],
+    },
+    201,
+  )
+  assert.equal(twoForOne.subtotal, 24000)
+  assert.equal(twoForOne.descuento, 12000)
+  assert.equal(twoForOne.total, 12000)
+  assert.equal(twoForOne.items[0].personalizacion.promocion.tipo, 'DOS_POR_UNO')
+  const split = await cashier(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'combo-lineas-separadas',
+      items: [
+        { producto_id: combo.id, cantidad: 1 },
+        { producto_id: combo.id, cantidad: 1 },
+      ],
+      pagos: [{ metodo: 'EFECTIVO', monto: 12000 }],
+    },
+    201,
+  )
+  assert.equal(split.descuento, 12000)
+  assert.equal(split.total, 12000)
+
+  await admin('/promociones/' + bogo.id, 'PUT', {
+    ...promotion,
+    tipo: 'PORCENTAJE',
+    valor: 15,
+  })
+  const percent = await cashier(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'combo-porcentaje',
+      items: [{ producto_id: combo.id, cantidad: 1 }],
+      pagos: [{ metodo: 'EFECTIVO', monto: 10200 }],
+    },
+    201,
+  )
+  assert.equal(percent.subtotal, 12000)
+  assert.equal(percent.descuento, 1800)
+  assert.equal(percent.total, 10200)
+
+  await admin('/promociones/' + bogo.id, 'PUT', { ...promotion, activa: false })
+  const manual = {
+    items: [{ producto_id: combo.id, cantidad: 1 }],
+    pagos: [{ metodo: 'EFECTIVO', monto: 11000 }],
+  }
+  await cashier('/ventas', 'POST', { ...manual, solicitud_id: 'sin-pin', descuento: 1000 }, 400)
+  await cashier(
+    '/ventas',
+    'POST',
+    { ...manual, solicitud_id: 'pin-malo', descuento: 1000, pin_admin: '0000' },
+    401,
+  )
+  const discounted = await cashier(
+    '/ventas',
+    'POST',
+    { ...manual, solicitud_id: 'pin-bueno', descuento: 1000, pin_admin: '1234' },
+    201,
+  )
+  assert.equal(discounted.descuento, 1000)
+  assert.equal(discounted.total, 11000)
+  await cashier(
+    '/ventas',
+    'POST',
+    {
+      ...manual,
+      solicitud_id: 'descuento-excesivo',
+      descuento: 12000,
+      pin_admin: '1234',
+      pagos: [{ metodo: 'EFECTIVO', monto: 1 }],
+    },
+    400,
+  )
+
+  await admin('/turno', 'POST', { base_inicial: 0 }, 201)
+  const adminSale = await admin(
+    '/ventas',
+    'POST',
+    {
+      solicitud_id: 'descuento-admin',
+      items: [{ producto_id: combo.id, cantidad: 1 }],
+      descuento: 500,
+      pagos: [{ metodo: 'NEQUI', monto: 11500 }],
+    },
+    201,
+  )
+  assert.equal(adminSale.total, 11500)
+})
+
+test('La migración incremental conserva los datos existentes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gelato-migracion-'))
+  const filename = join(dir, 'heladeria.db')
+  try {
+    const legacy = openDatabase(filename)
+    legacy.exec('DROP TABLE configuracion')
+    legacy.exec('DROP TABLE promociones')
+    legacy.prepare('UPDATE insumos SET stock_actual=? WHERE id=?').run(77, 1)
+    legacy
+      .prepare("INSERT INTO usuarios (nombre,rol,activo,pin_hash) VALUES ('Prueba','CAJERO',1,'x')")
+      .run()
+    legacy.pragma('user_version = 1')
+    legacy.close()
+
+    const migrated = openDatabase(filename)
+    try {
+      assert.equal(migrated.pragma('user_version', { simple: true }), 3)
+      assert.equal(
+        migrated.prepare('SELECT stock_actual FROM insumos WHERE id=?').get(1).stock_actual,
+        77,
+      )
+      assert.equal(
+        migrated.prepare("SELECT count(*) AS n FROM usuarios WHERE nombre='Prueba'").get().n,
+        1,
+      )
+      assert.ok(migrated.prepare('SELECT count(*) AS n FROM producto_recetas').get().n > 0)
+      assert.ok(
+        migrated.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='productos'").get().sql.includes('COMBOS'),
+      )
+      const promotionColumns = migrated
+        .prepare("SELECT name FROM pragma_table_info('promociones') ORDER BY cid")
+        .all()
+        .map((column) => column.name)
+      assert.deepEqual(promotionColumns, [
+        'id',
+        'nombre',
+        'producto_id',
+        'tipo',
+        'valor',
+        'dias_semana',
+        'hora_inicio',
+        'hora_fin',
+        'activa',
+      ])
+      assert.deepEqual(migrated.pragma('foreign_key_check'), [])
+      const row = migrated.prepare('SELECT * FROM configuracion WHERE id=1').get()
+      assert.equal(row.nombre_negocio, 'Gelato POS')
+      assert.equal(row.eslogan, 'Punto de venta')
+      assert.equal(row.nit, '')
+      assert.equal(row.mensaje_recibo, '¡Gracias por endulzar tu día!')
+      assert.equal(row.logo_base64, null)
+    } finally {
+      migrated.close()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

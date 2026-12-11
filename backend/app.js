@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { registerAuth } from './auth.js'
+import { registerSettings } from './settings.js'
+import { registerPromotions } from './promotions.js'
 import { registerInventory } from './inventory.js'
 import { registerCash } from './cash.js'
 import { registerSales } from './sales.js'
@@ -21,7 +23,7 @@ export function createApp(db) {
     })
     next()
   })
-  api.use(express.json({ limit: '96kb' }))
+  api.use(express.json({ limit: '512kb' }))
   api.use((req, res, next) => {
     res.set('Cache-Control', 'no-store')
     if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
@@ -36,10 +38,13 @@ export function createApp(db) {
     db.prepare('SELECT 1').get()
     res.json({ estado: 'listo' })
   })
+  const settings = registerSettings(api, db)
   const auth = registerAuth(api, db)
+  settings.protect(auth.requireAdmin)
   const inventory = registerInventory(api, db, auth.requireAdmin)
+  const promotions = registerPromotions(api, db, auth.requireAdmin)
   const cash = registerCash(api, db)
-  registerSales(api, db, inventory, cash, auth)
+  registerSales(api, db, inventory, cash, auth, promotions)
   registerReports(api, db, auth.requireAdmin)
   api.use((req, res) => res.status(404).json({ error: 'Ruta no encontrada.' }))
   app.use('/api', api)

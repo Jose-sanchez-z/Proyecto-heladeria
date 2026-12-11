@@ -55,6 +55,10 @@ async function pay() {
         <div class="amount-banner">
           <small>Total a cobrar</small><strong>{{ cop(store.total) }}</strong>
         </div>
+        <div v-if="store.promoDiscount || store.discount" class="pair">
+          <span>Descuentos aplicados</span>
+          <b>{{ cop(-(store.promoDiscount + store.discount)) }}</b>
+        </div>
         <label>Método de pago</label>
         <div class="chips">
           <button

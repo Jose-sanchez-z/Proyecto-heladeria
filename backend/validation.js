@@ -54,7 +54,7 @@ export function boolean(value, label) {
 }
 
 export const methods = ['EFECTIVO', 'NEQUI', 'DAVIPLATA', 'TRANSFERENCIA']
-export const categories = ['CONOS', 'COPAS', 'PALETAS', 'MALTEADAS', 'BEBIDAS', 'ADICIONES']
+export const categories = ['CONOS', 'COPAS', 'PALETAS', 'MALTEADAS', 'BEBIDAS', 'ADICIONES', 'COMBOS']
 export const images = [
   'cono-sencillo',
   'cono-doble',

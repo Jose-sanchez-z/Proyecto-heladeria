@@ -5,6 +5,7 @@ import {
   IceCreamBowl,
   IceCreamCone,
   Minus,
+  Percent,
   Plus,
   Search,
   ShoppingBag,
@@ -15,7 +16,7 @@ import Modal from '../components/Modal.vue'
 import Receipt from '../components/Receipt.vue'
 import Checkout from '../components/Checkout.vue'
 import { api, usePos } from '../store.js'
-import { categories, cop, searchKey } from '../format.js'
+import { categories, cop, promotionSavings, searchKey } from '../format.js'
 const store = usePos()
 const query = ref('')
 const category = ref('TODOS')
@@ -24,6 +25,10 @@ const product = ref(null)
 const flavors = ref([])
 const extras = ref([])
 const receipt = ref(null)
+const discountAmount = ref(0)
+const discountPin = ref('')
+const discountBusy = ref(false)
+const discountError = ref('')
 const error = ref('')
 const loading = ref(true)
 const updating = ref(false)
@@ -37,6 +42,7 @@ const products = computed(() =>
 const toppings = computed(() =>
   store.products.filter((p) => p.categoria === 'ADICIONES' && p.disponible),
 )
+const savings = computed(() => promotionSavings(store.cart))
 const price = computed(
   () =>
     (product.value?.precio_venta || 0) + extras.value.reduce((sum, item) => sum + item.precio_venta, 0),
@@ -50,6 +56,43 @@ async function load() {
     error.value = e.message
   } finally {
     loading.value = false
+  }
+}
+function promoFor(p) {
+  return store.promotions.find((promotion) => promotion.producto_id === p.id) ?? null
+}
+function promoLabel(promotion) {
+  if (!promotion) return ''
+  if (promotion.tipo === 'DOS_POR_UNO') return '2x1'
+  if (promotion.tipo === 'PORCENTAJE') return '-' + promotion.valor + '%'
+  return cop(promotion.valor)
+}
+
+function openDiscount() {
+  discountAmount.value = store.discount || ''
+  discountPin.value = ''
+  discountError.value = ''
+  modal.value = 'descuento'
+}
+async function saveDiscount() {
+  if (discountBusy.value) return
+  const amount = Math.round(Number(discountAmount.value) || 0)
+  if (amount < 0 || amount > store.maxDiscount) {
+    discountError.value = 'El descuento debe estar entre 0 y ' + cop(store.maxDiscount) + '.'
+    return
+  }
+  discountBusy.value = true
+  discountError.value = ''
+  try {
+    if (amount > 0 && !store.admin)
+      await api('/descuentos/validar', 'POST', { pin_admin: discountPin.value })
+    store.applyDiscount(amount, store.admin ? '' : discountPin.value)
+    modal.value = ''
+    store.notify(amount ? 'Descuento aplicado.' : 'Descuento retirado.')
+  } catch (e) {
+    discountError.value = e.message
+  } finally {
+    discountBusy.value = false
   }
 }
 function select(p) {
@@ -158,6 +201,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
             <span class="product-status" :class="{ soldout: !p.disponible }"
               ><i></i>{{ p.disponible ? 'Disponible' : 'Agotado' }}</span
             >
+            <span
+              v-if="promoFor(p)"
+              class="product-status"
+              :style="{ left: 'auto', right: '8px', background: '#6b395e', color: '#fff' }"
+              >{{ promoLabel(promoFor(p)) }}</span
+            >
           </div>
           <div class="product-info">
             <h3>{{ p.nombre }}</h3>
@@ -182,12 +231,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
         <p>Selecciona un producto del catálogo para comenzar.</p>
       </div>
       <div v-else class="ticket-lines">
-        <div v-for="line in store.cart" :key="line.key" class="ticket-line">
+        <div v-for="(line, index) in store.cart" :key="line.key" class="ticket-line">
           <div class="pair">
             <b>{{ line.name }}</b
             ><strong>{{ cop(line.price * line.qty) }}</strong>
           </div>
           <small>{{ [...line.flavors, ...line.toppings].map((i) => i.nombre).join(' · ') }}</small>
+          <small v-if="savings[index]">
+            Promo {{ promoLabel(line.promotion) }} · ahorras {{ cop(-savings[index]) }}
+          </small>
           <div class="pair">
             <div class="stepper">
               <button aria-label="Reducir cantidad" @click="change(line, -1)">
@@ -205,8 +257,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
       </div>
       <div class="ticket-totals">
         <div class="pair">
-          <span>Subtotal</span><span>{{ cop(store.total) }}</span>
+          <span>Subtotal</span><span>{{ cop(store.subtotal) }}</span>
         </div>
+        <div v-if="store.promoDiscount" class="pair">
+          <span>Promociones</span><span>{{ cop(-store.promoDiscount) }}</span>
+        </div>
+        <div class="pair">
+          <span>Descuento manual</span>
+          <span>{{ store.discount ? cop(-store.discount) : '—' }}</span>
+        </div>
+        <button class="btn secondary full" type="button" @click="openDiscount">
+          <Percent :size="17" />
+          {{ store.discount ? 'Editar descuento' : 'Descuento' }}
+        </button>
         <div class="pair total">
           <strong>Total</strong><strong>{{ cop(store.total) }}</strong>
         </div>
@@ -289,6 +352,45 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
       >
         Agregar al ticket · {{ cop(price) }}
       </button>
+    </Modal>
+    <Modal
+      v-if="modal === 'descuento'"
+      title="Descuento manual"
+      description="El descuento se resta del subtotal después de las promociones."
+      :busy="discountBusy"
+      @close="modal = ''"
+    >
+      <form @submit.prevent="saveDiscount">
+        <fieldset :disabled="discountBusy">
+          <div class="amount-banner">
+            <small>Máximo aplicable</small><strong>{{ cop(store.maxDiscount) }}</strong>
+          </div>
+          <label
+            >Descuento (COP)<input
+              v-model.number="discountAmount"
+              type="number"
+              inputmode="numeric"
+              min="0"
+              :max="store.maxDiscount"
+              step="1"
+              required
+          /></label>
+          <label v-if="!store.admin"
+            >PIN de administración<input
+              v-model="discountPin"
+              type="password"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder="4 dígitos"
+              autocomplete="off"
+              :required="Number(discountAmount) > 0"
+          /></label>
+          <p v-if="discountError" class="form-error" role="alert">{{ discountError }}</p>
+          <button class="btn primary full" :disabled="discountBusy">
+            {{ discountBusy ? 'Validando…' : 'Aplicar descuento' }}
+          </button>
+        </fieldset>
+      </form>
     </Modal>
     <Checkout v-if="modal === 'pagar'" @close="modal = ''" @paid="paid" />
     <Receipt v-if="modal === 'recibo'" :sale="receipt" @close="modal = ''" />

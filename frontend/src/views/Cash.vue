@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { ArrowDownUp, LockKeyhole, Wallet } from 'lucide-vue-next'
+import { ArrowDownUp, Copy, LockKeyhole, LogOut, Wallet } from 'lucide-vue-next'
 import { api, usePos } from '../store.js'
 import { cop, dateTime, movementNames, payments } from '../format.js'
 import Modal from '../components/Modal.vue'
@@ -16,6 +16,7 @@ const concept = ref('')
 const amount = ref('')
 const counted = ref('')
 const note = ref('')
+const summary = ref(null)
 const differenceLabel = computed(() => {
   const difference = Number(counted.value) - store.turn.total_efectivo_esperado
   if (difference > 0) return 'Sobrante'
@@ -52,28 +53,90 @@ async function submit() {
   error.value = ''
   try {
     if (modal.value === 'cierre') {
+      const turn = store.turn
       const result = await api('/turno/cierre', 'POST', {
         efectivo_real_contado: Number(counted.value),
         observaciones: note.value,
       })
-      store.notify('Turno cerrado. Diferencia: ' + cop(result.diferencia))
+      summary.value = {
+        ...turn,
+        ...result,
+        pagos: turn.pagos,
+        gastos: turn.gastos,
+        ingresos_extra: turn.ingresos_extra,
+      }
       store.resetCart()
-      store.turn = null
-      emit('closed')
-    } else {
-      store.turn = await api('/turno/movimientos', 'POST', {
-        tipo: type.value,
-        concepto: concept.value,
-        monto: Number(amount.value),
-      })
-      store.notify('Movimiento registrado.')
+      modal.value = 'cierre-resumen'
+      return
     }
+    store.turn = await api('/turno/movimientos', 'POST', {
+      tipo: type.value,
+      concepto: concept.value,
+      monto: Number(amount.value),
+    })
+    store.notify('Movimiento registrado.')
     modal.value = ''
   } catch (e) {
     error.value = e.message
   } finally {
     busy.value = false
   }
+}
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // El portapapeles puede estar bloqueado; se intenta con el método clásico.
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  let copied = false
+  try {
+    copied = document.execCommand?.('copy') ?? false
+  } catch {
+    copied = false
+  }
+  area.remove()
+  return copied
+}
+function closeText() {
+  const s = summary.value
+  return [
+    'Resumen de cierre de turno — ' + store.config.nombre_negocio,
+    `Turno #${s.id} · ${store.user?.nombre ?? ''}`,
+    'Cierre: ' + dateTime(s.fecha_cierre),
+    '',
+    'Base inicial: ' + cop(s.base_inicial),
+    'Ventas en efectivo: ' + cop(s.pagos.EFECTIVO),
+    'Nequi: ' + cop(s.pagos.NEQUI),
+    'Daviplata: ' + cop(s.pagos.DAVIPLATA),
+    'Transferencias: ' + cop(s.pagos.TRANSFERENCIA),
+    'Ingresos extra: ' + cop(s.ingresos_extra),
+    'Gastos: ' + cop(s.gastos),
+    'Efectivo esperado: ' + cop(s.total_efectivo_esperado),
+    'Efectivo contado: ' + cop(s.efectivo_real_contado),
+    'Diferencia: ' + cop(s.diferencia),
+    'Observaciones: ' + (s.observaciones || 'Sin observaciones'),
+  ].join('\n')
+}
+async function copyCloseSummary() {
+  if (await copyText(closeText()))
+    store.notify('Resumen de cierre copiado para WhatsApp.')
+  else store.notify('No se pudo copiar el resumen de cierre.', 'error')
+}
+function finish() {
+  store.resetCart()
+  store.turn = null
+  summary.value = null
+  modal.value = ''
+  emit('closed')
 }
 onMounted(load)
 </script>
@@ -177,7 +240,47 @@ onMounted(load)
       >
     </section>
     <Modal
-      v-if="modal"
+      v-if="modal === 'cierre-resumen' && summary"
+      title="Resumen de Cierre de Turno"
+      :description="'Turno #' + summary.id + ' · ' + dateTime(summary.fecha_cierre)"
+      @close="finish"
+    >
+      <div class="close-summary">
+        <div class="pair"><span>Base inicial</span><b>{{ cop(summary.base_inicial) }}</b></div>
+        <div class="pair">
+          <span>Ventas en efectivo</span><b>{{ cop(summary.pagos.EFECTIVO) }}</b>
+        </div>
+        <div class="pair"><span>Nequi</span><b>{{ cop(summary.pagos.NEQUI) }}</b></div>
+        <div class="pair"><span>Daviplata</span><b>{{ cop(summary.pagos.DAVIPLATA) }}</b></div>
+        <div class="pair">
+          <span>Transferencias</span><b>{{ cop(summary.pagos.TRANSFERENCIA) }}</b>
+        </div>
+        <div class="pair"><span>Ingresos extra</span><b>{{ cop(summary.ingresos_extra) }}</b></div>
+        <div class="pair"><span>Gastos</span><b>{{ cop(summary.gastos) }}</b></div>
+        <div class="pair total">
+          <span>Efectivo esperado</span><b>{{ cop(summary.total_efectivo_esperado) }}</b>
+        </div>
+        <div class="pair">
+          <span>Efectivo contado</span><b>{{ cop(summary.efectivo_real_contado) }}</b>
+        </div>
+        <div class="pair total">
+          <span>Diferencia</span><b>{{ cop(summary.diferencia) }}</b>
+        </div>
+        <div class="pair">
+          <span>Observaciones</span><span>{{ summary.observaciones || 'Sin observaciones' }}</span>
+        </div>
+      </div>
+      <div class="summary-actions">
+        <button class="btn secondary" type="button" @click="copyCloseSummary">
+          <Copy :size="17" /> Copiar resumen para WhatsApp
+        </button>
+        <button class="btn primary" type="button" @click="finish">
+          <LogOut :size="17" /> Finalizar y salir
+        </button>
+      </div>
+    </Modal>
+    <Modal
+      v-if="modal && modal !== 'cierre-resumen'"
       :title="modal === 'cierre' ? 'Cerrar turno' : 'Registrar movimiento'"
       :busy="busy"
       @close="modal = ''"

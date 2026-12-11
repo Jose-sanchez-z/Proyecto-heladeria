@@ -11,8 +11,9 @@ import {
   routeId,
   string,
 } from './validation.js'
+import { promotionSavings } from './promotions.js'
 
-export function registerSales(api, db, inventory, cash, auth) {
+export function registerSales(api, db, inventory, cash, auth, promotions) {
   const { supplyById, productById, getRecipes, moveStock } = inventory
   const saleById = db.prepare(
     `SELECT v.*,u.nombre AS empleado FROM ventas v JOIN usuarios u ON u.id=v.usuario_id WHERE v.id=?`,
@@ -80,7 +81,27 @@ export function registerSales(api, db, inventory, cash, auth) {
       })
       addRecipe(id, qty)
       const price = product.precio_venta + extras.reduce((sum, item) => sum + item.precio, 0)
-      return { product, qty, price, subtotal: price * qty, flavors, extras }
+      return {
+        product,
+        qty,
+        price,
+        base: product.precio_venta,
+        promotion: promotions.current(product.id),
+        subtotal: price * qty,
+        flavors,
+        extras,
+      }
+    })
+    const savings = promotionSavings(
+      lines.map((line) => ({
+        id: line.product.id,
+        promotion: line.promotion,
+        base: line.base,
+        qty: line.qty,
+      })),
+    )
+    lines.forEach((line, index) => {
+      line.saving = savings[index]
     })
     let cost = 0
     for (const [id, amount] of used) {
@@ -94,8 +115,18 @@ export function registerSales(api, db, inventory, cash, auth) {
     }
 
     const subtotal = lines.reduce((sum, line) => sum + line.subtotal, 0)
-    const discount =
-      user.rol === 'ADMIN' ? integer(data.descuento ?? 0, 'Descuento', 0, subtotal - 1) : 0
+    const promotionDiscount = Math.min(
+      lines.reduce((sum, line) => sum + line.saving, 0),
+      Math.max(0, subtotal - 1),
+    )
+    const manualDiscount = integer(
+      data.descuento ?? 0,
+      'Descuento',
+      0,
+      Math.max(0, subtotal - 1 - promotionDiscount),
+    )
+    if (manualDiscount > 0 && user.rol !== 'ADMIN') auth.adminPin(data.pin_admin)
+    const discount = promotionDiscount + manualDiscount
     const total = subtotal - discount
     const rows = list(data.pagos, 'Pagos', 1, 4).map((payment) => {
       check(payment && typeof payment === 'object', 'Pago no válido.')
@@ -136,7 +167,19 @@ export function registerSales(api, db, inventory, cash, auth) {
         line.qty,
         line.price,
         line.subtotal,
-        JSON.stringify({ sabores: line.flavors, toppings: line.extras }),
+        JSON.stringify({
+          sabores: line.flavors,
+          toppings: line.extras,
+          promocion: line.promotion
+            ? {
+                id: line.promotion.id,
+                nombre: line.promotion.nombre,
+                tipo: line.promotion.tipo,
+                valor: line.promotion.valor,
+              }
+            : null,
+          descuento_promocion: line.saving,
+        }),
       )
     const insertPayment = db.prepare(
       'INSERT INTO venta_pagos (venta_id,metodo,monto,referencia) VALUES (?,?,?,?)',
@@ -153,6 +196,10 @@ export function registerSales(api, db, inventory, cash, auth) {
       })
     cash.refreshTurn(turn.id)
     return receipt(id, user.rol)
+  })
+  api.post('/descuentos/validar', (req, res) => {
+    auth.adminPin(req.body.pin_admin)
+    res.json({ valido: true })
   })
   api.post('/ventas', (req, res) => res.status(201).json(sell.immediate(req.user, req.body)))
   api.get('/ventas/propias', (req, res) => {

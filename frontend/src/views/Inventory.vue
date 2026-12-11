@@ -1,6 +1,15 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { ArrowDownToLine, ClipboardList, Pencil, Plus, Search } from 'lucide-vue-next'
+import {
+  ArrowDownToLine,
+  ClipboardList,
+  Copy,
+  Pencil,
+  Plus,
+  Search,
+  ShoppingCart,
+  Trash2,
+} from 'lucide-vue-next'
 import Modal from '../components/Modal.vue'
 import { api, usePos } from '../store.js'
 import {
@@ -9,15 +18,18 @@ import {
   dateTime,
   movementNames,
   pictures,
+  promotionTypes,
   quantity,
   searchKey,
   supplyTypes,
   units,
+  weekdays,
 } from '../format.js'
 const store = usePos()
 const supplies = ref([]),
   products = ref([]),
-  history = ref([])
+  history = ref([]),
+  promotions = ref([])
 const hasMore = ref(false),
   busy = ref(false),
   error = ref(''),
@@ -26,11 +38,81 @@ const hasMore = ref(false),
 const tab = ref('stock'),
   query = ref(''),
   target = ref(null)
-const listed = computed(() =>
-  (tab.value === 'stock' ? supplies.value : products.value).filter((i) =>
-    searchKey(i.nombre).includes(searchKey(query.value)),
-  ),
+const listed = computed(() => {
+  const term = searchKey(query.value)
+  if (tab.value === 'promociones')
+    return promotions.value.filter((p) =>
+      searchKey(p.nombre + ' ' + p.producto_nombre).includes(term),
+    )
+  return (tab.value === 'stock' ? supplies.value : products.value).filter((i) =>
+    searchKey(i.nombre).includes(term),
+  )
+})
+const shopping = computed(() =>
+  supplies.value
+    .filter((supply) => supply.activo && supply.stock_actual <= supply.stock_minimo)
+    .map((supply) => {
+      const suggested = Math.max(1, Math.ceil(supply.stock_minimo * 2 - supply.stock_actual))
+      return {
+        ...supply,
+        suggested,
+        crates: supply.tipo === 'SABOR_HELADO' ? Math.ceil(suggested / 45) : 0,
+        cost: suggested * supply.costo_unitario,
+      }
+    }),
 )
+const shoppingTotal = computed(() =>
+  shopping.value.reduce((sum, supply) => sum + supply.cost, 0),
+)
+function shoppingDate() {
+  return new Intl.DateTimeFormat('es-CO', {
+    dateStyle: 'long',
+    timeZone: 'America/Bogota',
+  }).format(new Date())
+}
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // El portapapeles puede estar bloqueado; se intenta con el método clásico.
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  let copied = false
+  try {
+    copied = document.execCommand?.('copy') ?? false
+  } catch {
+    copied = false
+  }
+  area.remove()
+  return copied
+}
+async function copyShopping() {
+  const lines = [
+    'Lista de compras — ' + store.config.nombre_negocio,
+    shoppingDate(),
+    '',
+    ...shopping.value.map((supply) => {
+      const crates =
+        supply.tipo === 'SABOR_HELADO'
+          ? ` (${supply.crates} ${supply.crates === 1 ? 'cubeta' : 'cubetas'} de 45 bolas)`
+          : ''
+      return `• ${supply.nombre}: ${quantity(supply.suggested)} ${units[supply.unidad_medida]}${crates} — ${cop(supply.cost)}`
+    }),
+    '',
+    'Total estimado: ' + cop(shoppingTotal.value),
+  ]
+  if (await copyText(lines.join('\n')))
+    store.notify('Lista de compras copiada para WhatsApp.')
+  else store.notify('No se pudo copiar la lista de compras.', 'error')
+}
 async function loadHistory(more = false) {
   const cursor = more ? history.value.at(-1)?.id : null
   const rows = await api('/kardex' + (cursor ? '?antes=' + cursor : ''))
@@ -39,9 +121,14 @@ async function loadHistory(more = false) {
 }
 async function load() {
   try {
-    const [data] = await Promise.all([api('/inventario'), loadHistory()])
+    const [data, promos] = await Promise.all([
+      api('/inventario'),
+      api('/promociones'),
+      loadHistory(),
+    ])
     supplies.value = data.insumos
     products.value = data.productos
+    promotions.value = promos
   } catch (e) {
     store.notify(e.message, 'error')
   }
@@ -94,6 +181,31 @@ function edit(kind, item) {
           activo: true,
           receta: [],
         }
+  } else if (kind === 'promocion') {
+    const days = item?.dias_semana && item.dias_semana !== 'TODOS' ? JSON.parse(item.dias_semana) : []
+    form.value = item
+      ? {
+          nombre: item.nombre,
+          producto_id: item.producto_id,
+          tipo: item.tipo,
+          valor: item.valor,
+          dias_todos: item.dias_semana === 'TODOS',
+          dias: days,
+          hora_inicio: item.hora_inicio || '',
+          hora_fin: item.hora_fin || '',
+          activa: !!item.activa,
+        }
+      : {
+          nombre: '',
+          producto_id: '',
+          tipo: 'PORCENTAJE',
+          valor: 10,
+          dias_todos: true,
+          dias: [],
+          hora_inicio: '',
+          hora_fin: '',
+          activa: true,
+        }
   } else {
     form.value = {
       tipo: kind === 'surtido' ? 'COMPRA_PROVEEDOR' : 'MERMA_DERRETIDO',
@@ -111,7 +223,16 @@ async function save() {
   try {
     const data = form.value
     const id = target.value?.id
-    if (modal.value === 'insumo' || modal.value === 'producto') {
+    if (modal.value === 'promocion') {
+      const { dias_todos, dias, ...rest } = data
+      await api('/promociones' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', {
+        ...rest,
+        valor: Number(rest.valor) || 0,
+        dias_semana: dias_todos ? 'TODOS' : dias,
+        hora_inicio: rest.hora_inicio || null,
+        hora_fin: rest.hora_fin || null,
+      })
+    } else if (modal.value === 'insumo' || modal.value === 'producto') {
       await api(
         '/' + (modal.value === 'insumo' ? 'insumos' : 'productos') + (id ? '/' + id : ''),
         id ? 'PUT' : 'POST',
@@ -127,12 +248,80 @@ async function save() {
     busy.value = false
   }
 }
-const titles = { stock: 'Insumos y sabores', recetas: 'Productos y recetas', kardex: 'Historial Kardex' }
+const titles = {
+  stock: 'Insumos y sabores',
+  recetas: 'Productos y recetas',
+  promociones: 'Promociones',
+  kardex: 'Historial Kardex',
+}
 const editorTitle = computed(() => {
   if (modal.value === 'surtido') return 'Registrar surtido'
   if (modal.value === 'merma') return 'Reportar merma'
+  if (modal.value === 'promocion')
+    return target.value ? 'Editar promoción' : 'Nueva promoción'
   return (target.value ? 'Editar ' : 'Crear ') + (modal.value === 'producto' ? 'producto' : 'insumo')
 })
+function promotionPayload(p) {
+  return {
+    nombre: p.nombre,
+    producto_id: p.producto_id,
+    tipo: p.tipo,
+    valor: p.valor,
+    dias_semana: p.dias_semana,
+    hora_inicio: p.hora_inicio || null,
+    hora_fin: p.hora_fin || null,
+    activa: !!p.activa,
+  }
+}
+function promotionBenefit(p) {
+  if (p.tipo === 'DOS_POR_UNO') return '2x1'
+  if (p.tipo === 'PORCENTAJE') return '-' + p.valor + '%'
+  return cop(p.valor)
+}
+function promotionSchedule(p) {
+  const days =
+    p.dias_semana === 'TODOS'
+      ? 'Todos los días'
+      : JSON.parse(p.dias_semana)
+          .map((id) => weekdays.find(([day]) => day === id)?.[1])
+          .filter(Boolean)
+          .join(', ')
+  if (!p.hora_inicio && !p.hora_fin) return days
+  return days + ' · ' + (p.hora_inicio || '00:00') + '–' + (p.hora_fin || '24:00')
+}
+function toggleDay(id) {
+  form.value.dias = form.value.dias.includes(id)
+    ? form.value.dias.filter((day) => day !== id)
+    : [...form.value.dias, id]
+}
+async function togglePromotion(p) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const saved = await api('/promociones/' + p.id, 'PUT', {
+      ...promotionPayload(p),
+      activa: !p.activa,
+    })
+    p.activa = saved.activa
+  } catch (e) {
+    store.notify(e.message, 'error')
+  } finally {
+    busy.value = false
+  }
+}
+async function removePromotion(p) {
+  if (busy.value || !confirm('¿Eliminar la promoción ' + p.nombre + '?')) return
+  busy.value = true
+  try {
+    await api('/promociones/' + p.id, 'DELETE')
+    store.notify('Promoción eliminada.')
+    await load()
+  } catch (e) {
+    store.notify(e.message, 'error')
+  } finally {
+    busy.value = false
+  }
+}
 onMounted(load)
 </script>
 <template>
@@ -145,9 +334,17 @@ onMounted(load)
       <button
         v-if="tab !== 'kardex'"
         class="btn primary"
-        @click="edit(tab === 'stock' ? 'insumo' : 'producto', null)"
+        @click="
+          edit(
+            tab === 'stock' ? 'insumo' : tab === 'recetas' ? 'producto' : 'promocion',
+            null,
+          )
+        "
       >
-        <Plus :size="18" /> {{ tab === 'stock' ? 'Nuevo insumo' : 'Nuevo producto' }}
+        <Plus :size="18" />
+        {{
+          tab === 'stock' ? 'Nuevo insumo' : tab === 'recetas' ? 'Nuevo producto' : 'Nueva promoción'
+        }}
       </button>
     </div>
     <div class="chips">
@@ -163,13 +360,23 @@ onMounted(load)
     <section class="panel">
       <div class="section-heading">
         <h2>{{ titles[tab] }}</h2>
-        <div v-if="tab !== 'kardex'" class="search-box table-search">
-          <Search :size="17" /><input
-            v-model="query"
-            aria-label="Buscar en inventario"
-            type="search"
-            placeholder="Buscar por nombre…"
-          />
+        <div v-if="tab !== 'kardex'" class="inline inventory-tools">
+          <button
+            v-if="tab === 'stock'"
+            class="btn secondary small"
+            type="button"
+            @click="modal = 'compras'"
+          >
+            <ShoppingCart :size="17" /> Lista de compras
+          </button>
+          <div class="search-box table-search">
+            <Search :size="17" /><input
+              v-model="query"
+              aria-label="Buscar en inventario"
+              type="search"
+              placeholder="Buscar por nombre…"
+            />
+          </div>
         </div>
       </div>
       <div class="table-wrap">
@@ -258,6 +465,53 @@ onMounted(load)
             </tr>
           </tbody>
         </table>
+        <table v-else-if="tab === 'promociones'">
+          <thead>
+            <tr>
+              <th>Promoción</th>
+              <th>Producto</th>
+              <th>Beneficio</th>
+              <th>Horario</th>
+              <th>Estado</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in listed" :key="p.id">
+              <td>
+                <b>{{ p.nombre }}</b
+                ><small>{{ promotionTypes[p.tipo] }}</small>
+              </td>
+              <td>
+                {{ p.producto_nombre }}<small>{{ cop(p.producto_precio) }}</small>
+              </td>
+              <td>{{ promotionBenefit(p) }}</td>
+              <td>{{ promotionSchedule(p) }}</td>
+              <td>{{ p.activa ? 'Activa' : 'Pausada' }}</td>
+              <td>
+                <div class="inline">
+                  <button class="text-btn" @click="togglePromotion(p)">
+                    {{ p.activa ? 'Pausar' : 'Activar' }}
+                  </button>
+                  <button
+                    class="icon-button"
+                    :aria-label="'Editar ' + p.nombre"
+                    @click="edit('promocion', p)"
+                  >
+                    <Pencil :size="15" />
+                  </button>
+                  <button
+                    class="icon-button"
+                    :aria-label="'Eliminar ' + p.nombre"
+                    @click="removePromotion(p)"
+                  >
+                    <Trash2 :size="15" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
         <table v-else>
           <thead>
             <tr>
@@ -287,7 +541,46 @@ onMounted(load)
       </button>
     </section>
     <Modal
-      v-if="modal"
+      v-if="modal === 'compras'"
+      title="Lista de compras"
+      description="Insumos activos en o por debajo de su stock mínimo."
+      wide
+      @close="modal = ''"
+    >
+      <div v-if="shopping.length" class="shopping-list">
+        <div v-for="s in shopping" :key="s.id" class="pair list-item">
+          <div>
+            <b>{{ s.nombre }}</b>
+            <small>
+              {{ supplyTypes[s.tipo] }} · {{ quantity(s.stock_actual) }} de mín.
+              {{ quantity(s.stock_minimo) }} {{ units[s.unidad_medida] }}
+            </small>
+          </div>
+          <div class="shopping-value">
+            <b>{{ quantity(s.suggested) }} {{ units[s.unidad_medida] }}</b>
+            <small v-if="s.tipo === 'SABOR_HELADO'">
+              {{ s.crates }} {{ s.crates === 1 ? 'cubeta' : 'cubetas' }} de 45 bolas
+            </small>
+            <small>{{ cop(s.cost) }} estimados</small>
+          </div>
+        </div>
+        <div class="shopping-total">
+          <span>Total estimado del pedido</span>
+          <b>{{ cop(shoppingTotal) }}</b>
+        </div>
+      </div>
+      <p v-else class="empty">Todo el inventario está por encima del mínimo. ¡No hay nada que pedir!</p>
+      <button
+        class="btn primary full"
+        type="button"
+        :disabled="!shopping.length"
+        @click="copyShopping"
+      >
+        <Copy :size="17" /> Copiar para WhatsApp
+      </button>
+    </Modal>
+    <Modal
+      v-if="modal && modal !== 'compras'"
       :title="editorTitle"
       :description="['merma', 'surtido'].includes(modal) ? target.nombre : ''"
       :busy="busy"
@@ -409,6 +702,56 @@ onMounted(load)
               </button>
             </div>
           </template>
+          <template v-else-if="modal === 'promocion'">
+            <label class="span-all"
+              >Nombre de la promoción<input v-model.trim="form.nombre" maxlength="90" required
+            /></label>
+            <label
+              >Producto<select v-model.number="form.producto_id" required>
+                <option disabled value="">Seleccionar producto</option>
+                <option v-for="p in products" :key="p.id" :value="p.id">{{ p.nombre }}</option>
+              </select></label
+            >
+            <label
+              >Tipo<select v-model="form.tipo">
+                <option v-for="(name, id) in promotionTypes" :key="id" :value="id">
+                  {{ name }}
+                </option>
+              </select></label
+            >
+            <label v-if="form.tipo !== 'DOS_POR_UNO'"
+              >{{ form.tipo === 'PORCENTAJE' ? 'Porcentaje (%)' : 'Precio promocional (COP)' }}
+              <input
+                v-model.number="form.valor"
+                type="number"
+                min="1"
+                :max="form.tipo === 'PORCENTAJE' ? 100 : undefined"
+                step="1"
+                required
+            /></label>
+            <label class="check-row span-all"
+              ><input v-model="form.dias_todos" type="checkbox" />Todos los días</label
+            >
+            <div v-if="!form.dias_todos" class="span-all">
+              <div class="chips compact">
+                <button
+                  v-for="[id, name] in weekdays"
+                  :key="id"
+                  type="button"
+                  :class="{ selected: form.dias.includes(id) }"
+                  @click="toggleDay(id)"
+                >
+                  {{ name }}
+                </button>
+              </div>
+            </div>
+            <label
+              >Hora inicial<input v-model="form.hora_inicio" type="time" /></label
+            ><label>Hora final<input v-model="form.hora_fin" type="time" /></label>
+            <label class="check-row span-all"
+              ><input v-model="form.activa" type="checkbox" />Promoción activa</label
+            >
+          </template>
           <template v-else>
             <label
               v-if="modal === 'surtido' && target.tipo === 'SABOR_HELADO'"
@@ -443,7 +786,16 @@ onMounted(load)
         </div>
         <p v-if="error" class="form-error">{{ error }}</p>
         <button class="btn primary full" :disabled="busy">
-          Guardar {{ modal === 'merma' ? 'merma' : modal === 'surtido' ? 'surtido' : 'cambios' }}
+          Guardar
+          {{
+            modal === 'merma'
+              ? 'merma'
+              : modal === 'surtido'
+                ? 'surtido'
+                : modal === 'promocion'
+                  ? 'promoción'
+                  : 'cambios'
+          }}
         </button>
       </form>
     </Modal>

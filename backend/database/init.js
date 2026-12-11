@@ -96,24 +96,67 @@ const migrations = [
     vence INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE configuracion (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    nombre_negocio TEXT NOT NULL DEFAULT 'Gelato POS',
+    eslogan TEXT DEFAULT 'Punto de venta',
+    nit TEXT DEFAULT '',
+    telefono TEXT DEFAULT '',
+    direccion TEXT DEFAULT '',
+    mensaje_recibo TEXT DEFAULT '¡Gracias por endulzar tu día!',
+    logo_base64 TEXT DEFAULT NULL
+  );
+  INSERT INTO configuracion (id) VALUES (1);
+  `,
+  `
+  CREATE TABLE productos_nuevo (
+    id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
+    categoria TEXT NOT NULL CHECK(categoria IN ('CONOS','COPAS','PALETAS','MALTEADAS','BEBIDAS','ADICIONES','COMBOS')),
+    precio_venta REAL NOT NULL CHECK(precio_venta >= 0),
+    tipo_venta TEXT NOT NULL CHECK(tipo_venta IN ('DIRECTO','ARMADO')),
+    requiere_sabores INTEGER NOT NULL DEFAULT 0 CHECK(requiere_sabores BETWEEN 0 AND 12),
+    permite_toppings INTEGER NOT NULL DEFAULT 0 CHECK(permite_toppings IN (0,1)),
+    imagen_icono TEXT, activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0,1))
+  );
+  INSERT INTO productos_nuevo SELECT * FROM productos;
+  DROP TABLE productos;
+  ALTER TABLE productos_nuevo RENAME TO productos;
+  CREATE TABLE promociones (
+    id INTEGER PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    producto_id INTEGER NOT NULL REFERENCES productos(id),
+    tipo TEXT NOT NULL CHECK(tipo IN ('PORCENTAJE','PRECIO_FIJO','DOS_POR_UNO')),
+    valor REAL NOT NULL CHECK(valor >= 0),
+    dias_semana TEXT NOT NULL DEFAULT 'TODOS',
+    hora_inicio TEXT,
+    hora_fin TEXT,
+    activa INTEGER NOT NULL DEFAULT 1 CHECK(activa IN (0,1))
+  );
+  CREATE INDEX promociones_producto ON promociones(producto_id);
+  `,
 ]
 
 export function openDatabase(filename = process.env.GELATO_DB || resolve('data/heladeria.db')) {
   if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true })
   const db = new Database(filename)
   db.pragma('journal_mode = WAL')
-  db.pragma('foreign_keys = ON')
-  db.transaction(() => {
-    const version = db.pragma('user_version', { simple: true })
-    if (version > migrations.length)
-      throw new Error('La base de datos pertenece a una versión más reciente.')
-    for (const [index, sql] of migrations.entries()) {
-      if (index < version) continue
-      db.exec(sql)
-      if (index === 0) seed(db, hashPin)
-      db.pragma(`user_version = ${index + 1}`)
-    }
-  }).immediate()
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      const version = db.pragma('user_version', { simple: true })
+      if (version > migrations.length)
+        throw new Error('La base de datos pertenece a una versión más reciente.')
+      for (const [index, sql] of migrations.entries()) {
+        if (index < version) continue
+        db.exec(sql)
+        if (index === 0) seed(db, hashPin)
+        db.pragma(`user_version = ${index + 1}`)
+      }
+    }).immediate()
+  } finally {
+    db.pragma('foreign_keys = ON')
+  }
   return db
 }
 

@@ -9,6 +9,55 @@ export const dateTime = (n) =>
         timeZone: 'America/Bogota',
       }).format(new Date(n))
     : '—'
+export function promotionSaving(promotion, base, quantity) {
+  if (!promotion || quantity <= 0) return 0
+  let saving = 0
+  if (promotion.tipo === 'DOS_POR_UNO') saving = Math.floor(quantity / 2) * base
+  else if (promotion.tipo === 'PORCENTAJE')
+    saving = Math.round(base * (promotion.valor / 100)) * quantity
+  else if (promotion.tipo === 'PRECIO_FIJO' && promotion.valor < base)
+    saving = (base - promotion.valor) * quantity
+  return Math.max(0, Math.min(Math.round(saving), base * quantity))
+}
+export function promotionSavings(items) {
+  const groups = new Map()
+  const savings = items.map(() => 0)
+  items.forEach((item, index) => {
+    if (!item.promotion) return
+    const group = groups.get(item.id) ?? {
+      indexes: [],
+      promotion: item.promotion,
+      base: item.base,
+    }
+    group.indexes.push(index)
+    groups.set(item.id, group)
+  })
+  for (const group of groups.values()) {
+    let previous = 0
+    let quantity = 0
+    for (const index of group.indexes) {
+      quantity += items[index].qty
+      const current = promotionSaving(group.promotion, group.base, quantity)
+      savings[index] = current - previous
+      previous = current
+    }
+  }
+  return savings
+}
+export const promotionTypes = {
+  PORCENTAJE: 'Porcentaje',
+  PRECIO_FIJO: 'Precio fijo',
+  DOS_POR_UNO: 'Dos por uno',
+}
+export const weekdays = [
+  [1, 'Lunes'],
+  [2, 'Martes'],
+  [3, 'Miércoles'],
+  [4, 'Jueves'],
+  [5, 'Viernes'],
+  [6, 'Sábado'],
+  [0, 'Domingo'],
+]
 export const categories = [
   ['TODOS', 'Todos'],
   ['CONOS', 'Conos'],
@@ -17,6 +66,7 @@ export const categories = [
   ['MALTEADAS', 'Malteadas'],
   ['BEBIDAS', 'Bebidas'],
   ['ADICIONES', 'Adiciones'],
+  ['COMBOS', 'Combos'],
 ]
 export const payments = {
   EFECTIVO: 'Efectivo',

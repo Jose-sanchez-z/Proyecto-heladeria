@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { promotionSavings } from './format.js'
 
 export async function api(path, method = 'GET', data) {
   let response
@@ -37,23 +38,61 @@ export const usePos = defineStore('pos', {
   state: () => ({
     user: null,
     turn: null,
+    config: {
+      nombre_negocio: 'Gelato POS',
+      eslogan: 'Punto de venta',
+      nit: '',
+      telefono: '',
+      direccion: '',
+      mensaje_recibo: '¡Gracias por endulzar tu día!',
+      logo_base64: null,
+    },
     products: [],
     flavors: [],
+    promotions: [],
     cart: [],
+    manualDiscount: 0,
+    discountPin: '',
     saleKey: null,
     notice: null,
     noticeId: 0,
   }),
   getters: {
-    total: (state) => state.cart.reduce((sum, line) => sum + line.price * line.qty, 0),
+    subtotal: (state) => state.cart.reduce((sum, line) => sum + line.price * line.qty, 0),
+    promoDiscount: (state) => {
+      const subtotal = state.cart.reduce((sum, line) => sum + line.price * line.qty, 0)
+      const savings = promotionSavings(state.cart).reduce((sum, value) => sum + value, 0)
+      return Math.min(savings, Math.max(0, subtotal - 1))
+    },
+    maxDiscount() {
+      return Math.max(0, this.subtotal - this.promoDiscount - 1)
+    },
+    discount(state) {
+      return Math.min(Math.max(0, state.manualDiscount), this.maxDiscount)
+    },
+    total() {
+      return this.subtotal - this.promoDiscount - this.discount
+    },
     itemCount: (state) => state.cart.reduce((sum, line) => sum + line.qty, 0),
     admin: (state) => state.user?.rol === 'ADMIN',
   },
   actions: {
+    async refreshConfig() {
+      this.config = { ...this.config, ...(await api('/configuracion')) }
+    },
     async refreshCatalog() {
-      const { productos, sabores } = await api('/catalogo')
+      const [{ productos, sabores }, promociones] = await Promise.all([
+        api('/catalogo'),
+        api('/promociones?vigentes=1'),
+      ])
       this.products = productos
       this.flavors = sabores
+      this.promotions = promociones
+      for (const line of this.cart) {
+        const promotion = promociones.find((item) => item.producto_id === line.id) ?? null
+        line.promotion = promotion
+        line.base = this.products.find((item) => item.id === line.id)?.precio_venta ?? line.base
+      }
     },
     async refreshTurn() {
       this.turn = await api('/turno')
@@ -75,6 +114,8 @@ export const usePos = defineStore('pos', {
         qty: 1,
         flavors,
         toppings,
+        base: product.precio_venta,
+        promotion: this.promotions.find((item) => item.producto_id === product.id) ?? null,
         price: product.precio_venta + toppings.reduce((sum, item) => sum + item.precio_venta, 0),
       })
       this.saleKey = null
@@ -87,6 +128,13 @@ export const usePos = defineStore('pos', {
     },
     resetCart() {
       this.cart = []
+      this.manualDiscount = 0
+      this.discountPin = ''
+      this.saleKey = null
+    },
+    applyDiscount(amount, pin = '') {
+      this.manualDiscount = Math.max(0, Math.round(Number(amount) || 0))
+      this.discountPin = pin
       this.saleKey = null
     },
     async charge(payments, received) {
@@ -103,6 +151,12 @@ export const usePos = defineStore('pos', {
         })),
         pagos: payments,
         efectivo_recibido: received,
+        ...(this.discount > 0
+          ? {
+              descuento: this.discount,
+              ...(this.admin ? {} : { pin_admin: this.discountPin }),
+            }
+          : {}),
       })
       this.resetCart()
       await Promise.allSettled([this.refreshCatalog(), this.refreshTurn()])

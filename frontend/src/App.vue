@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   Package,
+  Settings as SettingsIcon,
   Users,
   Wallet,
   X,
@@ -20,6 +21,7 @@ import Inventory from './views/Inventory.vue'
 import Cash from './views/Cash.vue'
 import Reports from './views/Reports.vue'
 import Employees from './views/Employees.vue'
+import SettingsView from './views/Settings.vue'
 import { api, usePos } from './store.js'
 
 const store = usePos()
@@ -32,9 +34,16 @@ const links = [
   { id: 'inventory', name: 'Inventario', icon: Package, component: Inventory, admin: true },
   { id: 'reports', name: 'Reportes', icon: BarChart3, component: Reports, admin: true },
   { id: 'employees', name: 'Empleados', icon: Users, component: Employees, admin: true },
+  { id: 'settings', name: 'Configuración', icon: SettingsIcon, component: SettingsView, admin: true },
 ]
 const currentPage = computed(() => links.find((link) => link.id === page.value) ?? links[0])
 const visibleLinks = computed(() => links.filter((link) => !link.admin || store.admin))
+const operationLinks = computed(
+  () => visibleLinks.value.filter((link) => !['employees', 'settings'].includes(link.id)),
+)
+const adminLinks = computed(() =>
+  visibleLinks.value.filter((link) => ['employees', 'settings'].includes(link.id)),
+)
 const initials = computed(() =>
   store.user?.nombre
     .split(' ')
@@ -68,6 +77,11 @@ async function logout() {
 
 onMounted(async () => {
   try {
+    await store.refreshConfig()
+  } catch (err) {
+    store.notify(err.message, 'error')
+  }
+  try {
     const user = await api('/sesion')
     await store.refreshTurn()
     store.user = user
@@ -82,7 +96,7 @@ onMounted(async () => {
 <template>
   <div v-if="starting" class="app-loading">
     <Brand />
-    <p>Iniciando Gelato POS…</p>
+    <p>Iniciando {{ store.config.nombre_negocio }}…</p>
   </div>
   <Access v-else-if="!store.user || !store.turn" @ready="navigate('pos')" />
   <div v-else class="app-shell">
@@ -95,7 +109,7 @@ onMounted(async () => {
       <nav aria-label="Navegación principal">
         <div class="nav-label">Operación</div>
         <button
-          v-for="link in visibleLinks.filter((item) => item.id !== 'employees')"
+          v-for="link in operationLinks"
           :key="link.id"
           class="nav-link"
           :class="{ 'nav-active': page === link.id }"
@@ -107,12 +121,14 @@ onMounted(async () => {
         <template v-if="store.admin">
           <div class="nav-label nav-label-spaced">Administración</div>
           <button
+            v-for="link in adminLinks"
+            :key="link.id"
             class="nav-link"
-            :class="{ 'nav-active': page === 'employees' }"
-            :aria-current="page === 'employees' ? 'page' : undefined"
-            @click="navigate('employees')"
+            :class="{ 'nav-active': page === link.id }"
+            :aria-current="page === link.id ? 'page' : undefined"
+            @click="navigate(link.id)"
           >
-            <Users :size="19" />Empleados
+            <component :is="link.icon" :size="19" />{{ link.name }}
           </button>
         </template>
       </nav>
@@ -164,3 +180,9 @@ onMounted(async () => {
     </div>
   </Transition>
 </template>
+
+<style scoped>
+.sidebar :deep(.brand > span.brand-name) {
+  font-size: 20px;
+}
+</style>

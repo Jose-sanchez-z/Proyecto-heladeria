@@ -119,7 +119,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keypad))
         <div class="access-art-copy">
           <span class="art-label"><span class="art-rule"></span> GESTIÓN DE HELADERÍA</span>
           <h1>Punto de<br /><em>venta.</em></h1>
-          <p>Ventas, inventario y caja por turnos.</p>
+          <p>{{ store.config.eslogan || 'Ventas, inventario y caja por turnos.' }}</p>
         </div>
         <img
           class="art-photo"
@@ -213,7 +213,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keypad))
       </section>
     </main>
     <footer class="access-bottom">
-      <span><MapPin :size="14" /> Colombia · COP</span
+      <span><MapPin :size="14" /> {{ store.config.direccion || 'Colombia · COP' }}</span
       ><span
         ><CalendarDays :size="14" />{{
           new Intl.DateTimeFormat('es-CO', {

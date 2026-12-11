@@ -1508,6 +1508,107 @@ input[type='color'] {
     padding: 10px;
   }
 }
+.inventory-tools {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.inventory-tools .table-search {
+  width: min(220px, 100%);
+}
+.shopping-list .list-item {
+  align-items: flex-start;
+}
+.shopping-value {
+  text-align: right;
+  flex-shrink: 0;
+}
+.shopping-list small {
+  margin-top: 3px;
+}
+.shopping-total {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px dashed #d9cdd4;
+  margin: 8px 0 16px;
+  padding-top: 14px;
+  font-size: 16px;
+}
+.close-summary {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 4px 14px;
+  margin-bottom: 16px;
+  background: #fffafc;
+}
+.close-summary .pair {
+  padding: 8px 0;
+  border-bottom: 1px solid #f1ecef;
+  font-size: 14px;
+}
+.close-summary .pair:last-child {
+  border-bottom: 0;
+}
+.close-summary .pair.total {
+  font-weight: 700;
+}
+.close-summary .pair > :last-child {
+  text-align: right;
+}
+.summary-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.summary-actions .btn {
+  flex: 1 1 190px;
+}
+.comanda {
+  text-align: left;
+}
+.comanda-title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  margin-top: 4px;
+}
+.comanda-sale {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 10px 0 4px;
+}
+.comanda-sale strong {
+  font-size: 34px;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.comanda-sale b {
+  font-size: 20px;
+}
+.comanda-item {
+  border-top: 1px dashed #cabfc8;
+  padding: 10px 0;
+  break-inside: avoid;
+}
+.comanda-line {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+.comanda-line b {
+  font-size: 22px;
+  line-height: 1;
+}
+.comanda-line strong {
+  font-size: 17px;
+}
+.comanda-item p {
+  font-size: 16px;
+  margin-top: 6px;
+}
 @media print {
   @page {
     size: auto;
@@ -1561,6 +1662,30 @@ input[type='color'] {
   }
   .receipt-item {
     break-inside: avoid;
+  }
+  .comanda {
+    text-align: left;
+  }
+  .comanda-title {
+    font-size: 13px;
+  }
+  .comanda-sale strong {
+    font-size: 30px;
+  }
+  .comanda-sale b {
+    font-size: 16px;
+  }
+  .comanda-line b {
+    font-size: 20px;
+  }
+  .comanda-line strong {
+    font-size: 15px;
+  }
+  .comanda-item {
+    border-top: 1px dashed #666;
+  }
+  .comanda-item p {
+    font-size: 12px;
   }
 }
 @media (pointer: coarse) {
